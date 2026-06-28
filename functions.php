@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Scope from main software
+ * @var object $hooks;
+ * @var int $uid;
+ */
+
 // version 1.0.0
 
 // return will stop processing preceding code and will allow other functions.php to run if found by the Plugin class. exit() will stop the whole script.
@@ -204,7 +210,7 @@ function outbox_invoice_sent_fn($invoiceObj, $uid){
 
 /* after register company */
 $hooks->add_action('after_register_payment_success', 'collectio_after_register_payment_success_fn');
-function collectio_after_register_payment_success_fn($invoiceID, $uid, $moreData = null){
+function collectio_after_register_payment_success_fn(int $invoiceID, int $uid, array $moreData = null): void{
     // get status
     $collectionStatus = Metadata::get('collectio_status_'.$invoiceID, $uid);
     
