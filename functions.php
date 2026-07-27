@@ -17,6 +17,140 @@ use Bullyard\Predator\GetInvoiceRemainingAmountByClientAndInvoiceNumber;
 use Bullyard\Predator\PredatorAddCreditor;
 use Bullyard\Predator\PredatorCaseImport;
 
+/**
+ * Whether a Collectio reporting toggle is enabled, given a Settings value.
+ * Reporting is ON by default: an unset setting (null) counts as enabled, and only
+ * an explicit falsy value (0, "0", false, "false") disables it.
+ *
+ * Pass the raw Settings::get('...') value in so the literal setting key stays at the
+ * call site (the admin settings usage scanner only detects literal Settings::get keys).
+ */
+function collectio_reporting_enabled($value): bool {
+    if ($value === null) return true;
+    return !($value === 0 || $value === '0' || $value === false || strtolower((string) $value) === 'false');
+}
+
+/**
+ * Who may see the Predator case status log on the invoice page.
+ * Admin-only for now; enable it for all users by setting collectio_case_statuslog_public
+ * to a truthy value (1/"1"/true/"true") in ?go=admin&page=settings.
+ */
+function collectio_statuslog_visible(): bool {
+    if (!empty($_SESSION['admin']) && (int) $_SESSION['admin'] === 1) return true;
+    $public = Settings::get('collectio_case_statuslog_public');
+    return ($public === 1 || $public === '1' || $public === true || strtolower((string) $public) === 'true');
+}
+
+/**
+ * Normalize a Predator SOAP result's PaymentSet->Payment into a plain array.
+ * SOAP returns a single object (not an array) when there is only one row.
+ */
+function collectio_normalize_predator_payments($result): array {
+    if ($result && isset($result->PaymentSet->Payment)) {
+        return is_array($result->PaymentSet->Payment) ? $result->PaymentSet->Payment : array($result->PaymentSet->Payment);
+    }
+    return array();
+}
+
+/**
+ * Fetch every Predator status/activity AND every registered payment for a case, merge
+ * them chronologically (newest first) and build the status-log modal payload. Each row
+ * is tagged with its source (status vs payment) so the two feeds are distinguishable.
+ *
+ * Returns ['status' => 'ok', 'title' => ..., 'html' => ...] or an error payload.
+ */
+function collectio_get_case_statuslog_response($caseNo, $creditorID): array {
+    if (empty($caseNo) || empty($creditorID)) {
+        return array('status' => 'error', 'message' => 'Mangler sak- eller kreditor-informasjon for denne fakturaen.');
+    }
+
+    $title = 'Statuslogg for sak '.$caseNo;
+    $rows  = array();
+    $seq   = 0; // preserves a stable order when several rows share a date
+
+    // --- Statuses / activities (ExportStatusByFilter) ---
+    try {
+        $statusApi    = new \Bullyard\Predator\ExportStatusByFilter();
+        $statusResult = $statusApi->getResult($caseNo, $caseNo, $creditorID);
+    } catch (\Throwable $e) {
+        $statusResult = false;
+    }
+    foreach (collectio_normalize_predator_payments($statusResult) as $p) {
+        $actionCode = isset($p->Receipt->ActionCode) ? (string) $p->Receipt->ActionCode : '';
+        $statusCode = isset($p->Receipt->CaseDebtCollectionStatusCode) ? (string) $p->Receipt->CaseDebtCollectionStatusCode : '';
+        $code = $actionCode !== '' ? $actionCode : $statusCode;
+        $ts   = strtotime($p->DateOfPayment ?? '');
+        $rows[] = array(
+            'ts'     => $ts ?: 0,
+            'seq'    => ++$seq,
+            'source' => 'status',
+            'date'   => $ts ? date('d.m.Y', $ts) : '—',
+            'code'   => $code !== '' ? $code : '—',
+            'text'   => !empty($p->InvoiceText) ? (string) $p->InvoiceText : collectio_completed_case_number_to_text($code),
+        );
+    }
+
+    // --- Registered payments (ExportPaymentsByFilter). A payment failure must not
+    // hide the status feed, so this is best-effort. Use a wide date window so historic
+    // payments (and any reported credit notes) are included, not just the recent default. ---
+    try {
+        $paymentApi    = new \Bullyard\Predator\ExportPaymentsByFilter();
+        $paymentResult = $paymentApi->getResult($caseNo, $creditorID, '2020-01-01', date('Y-m-d'));
+    } catch (\Throwable $e) {
+        $paymentResult = false;
+    }
+    foreach (collectio_normalize_predator_payments($paymentResult) as $p) {
+        $ts       = strtotime($p->DateOfPayment ?? '');
+        $capital  = isset($p->Capital) ? (float) $p->Capital : 0;
+        $amount   = function_exists('currency_nor2') ? currency_nor2($capital) : number_format($capital, 2, ',', ' ');
+        $infoType = isset($p->InformationType) ? trim((string) $p->InformationType) : '';
+        $rows[] = array(
+            'ts'     => $ts ?: 0,
+            'seq'    => ++$seq,
+            'source' => 'payment',
+            'date'   => $ts ? date('d.m.Y', $ts) : '—',
+            'code'   => $infoType !== '' ? $infoType : 'Betaling',
+            'text'   => 'Innbetaling: '.$amount,
+        );
+    }
+
+    if (empty($rows)) {
+        return array(
+            'status' => 'ok',
+            'title'  => $title,
+            'html'   => '<p class="text-muted mb-0">Ingen status- eller betalingsoppdateringer er registrert for denne saken enda.</p>',
+        );
+    }
+
+    // Newest first; keep insertion order (seq) as tiebreaker within the same date
+    usort($rows, function ($a, $b) {
+        return ($a['ts'] === $b['ts']) ? ($b['seq'] <=> $a['seq']) : ($b['ts'] <=> $a['ts']);
+    });
+
+    $rowsHtml = '';
+    foreach ($rows as $r) {
+        $isPayment  = ($r['source'] === 'payment');
+        $rowClass   = $isPayment ? 'table-success' : '';
+        $sourceBadge = $isPayment
+            ? '<span class="badge badge-success">Betaling</span>'
+            : '<span class="badge badge-secondary">Status</span>';
+
+        $rowsHtml .= '<tr class="'.$rowClass.'">'
+            . '<td class="text-nowrap">'.htmlspecialchars($r['date']).'</td>'
+            . '<td>'.$sourceBadge.'</td>'
+            . '<td><span class="badge badge-light border">'.htmlspecialchars($r['code']).'</span></td>'
+            . '<td>'.htmlspecialchars($r['text']).'</td>'
+            . '</tr>';
+    }
+
+    $html = '<div class="table-responsive"><table class="table table-sm table-striped mb-0">'
+        . '<thead><tr><th>Dato</th><th>Kilde</th><th>Kode</th><th>Beskrivelse</th></tr></thead>'
+        . '<tbody>'.$rowsHtml.'</tbody></table>'
+        . '<p class="text-muted small mt-2 mb-0"><span class="badge badge-secondary">Status</span> = hendelse/aktivitet hos innkrever, <span class="badge badge-success">Betaling</span> = registrert innbetaling.</p>'
+        . '</div>';
+
+    return array('status' => 'ok', 'title' => $title, 'html' => $html);
+}
 
 
 /* HOOKS */
@@ -219,7 +353,20 @@ function collectio_after_register_payment_success_fn(int $invoiceID, int $uid, a
     
     // Check if status is processing and call payment registration
     if ($collectionStatus == "processing") {
-       
+
+        // Never report the offsetting payment that is auto-registered when an invoice is
+        // credited by a credit note. That is reported separately as a credit note (negative
+        // capital) via the after_invoice_credited hook; reporting it here would double-count
+        // it as a positive payment to Predator.
+        if (isset($moreData['comment']) && stripos((string) $moreData['comment'], 'Motregnet kreditnota') === 0) {
+            return;
+        }
+
+        // Respect the payment-reporting toggle (on by default)
+        if (!collectio_reporting_enabled(Settings::get('collectio_report_payments'))) {
+            return;
+        }
+
         // try to register payment
         try {
             // Get case number from metadata
@@ -307,6 +454,57 @@ function collectio_after_register_payment_success_fn(int $invoiceID, int $uid, a
 
     
     //error_log("Remaining: ".$remaining);
+}
+
+/* report a credit note to Predator when a collected invoice is fully credited */
+$hooks->add_action('after_invoice_credited', 'collectio_after_invoice_credited_fn');
+function collectio_after_invoice_credited_fn(int $invoiceID, int $uid, array $moreData = null): void{
+    // Only report when the credited invoice has an active collection case
+    $collectionStatus = Metadata::get('collectio_status_'.$invoiceID, $uid);
+    if ($collectionStatus !== "processing") return;
+
+    // Respect the credit-note-reporting toggle (on by default)
+    if (!collectio_reporting_enabled(Settings::get('collectio_report_creditnotes'))) return;
+
+    try {
+        $caseNumber = Metadata::get('collectio_case_'.$invoiceID, $uid);
+        $creditorId = Metadata::get('collectio_creditor_id', $uid);
+
+        // Predator InvoiceNumber = the original (credited) invoice's public id
+        $invoiceNumber = $moreData['original_invoice_public_id'] ?? null;
+        if (empty($invoiceNumber)) {
+            $invoiceData = q("SELECT invoiceid FROM invoice WHERE id = '".intval($invoiceID)."' AND uid = '".intval($uid)."' LIMIT 1");
+            if ($invoiceData && $invoiceData->num_rows > 0) {
+                $invoiceNumber = mfa($invoiceData)['invoiceid'];
+            }
+        }
+
+        // Amount credited (NOK), reported to Predator as a negative capital credit note
+        $capital = isset($moreData['value']) ? round(abs((float) $moreData['value']), 2) : 0;
+
+        // Convert credit date to YYYY-MM-DD
+        if (isset($moreData['date']) && strtotime($moreData['date']) !== false) {
+            $dateOfPayment = date('Y-m-d', strtotime($moreData['date']));
+        } else {
+            $dateOfPayment = date('Y-m-d');
+        }
+
+        if ($caseNumber && $creditorId && $invoiceNumber && $capital > 0) {
+            $className = 'Bullyard\\Predator\importPaymentsByProxy';
+            if (class_exists($className)) {
+                $predator = new $className();
+                if (method_exists($predator, 'registerPayment')) {
+                    $response = $predator->registerPayment($caseNumber, $creditorId, $invoiceNumber, $dateOfPayment, -$capital, 'CreditNote', $invoiceNumber);
+                    if (is_object($response) && $response->Imported == "true") {
+                        // Activity log on the credited invoice so the user sees it was also credited at Collectio
+                        \LogInvoiceActions::add($uid, $invoiceID, 'Collectio credit note registered', 'Sak: '.$caseNumber.', kreditert: '.$capital);
+                    }
+                }
+            }
+        }
+    } catch (\Throwable $e) {
+        debug("Collectio plugin: after_invoice_credited", "Collectio plugin: credit note registration error for invoice ".$invoiceID.": ".$e->getMessage());
+    }
 }
 
 /* after delete company */
@@ -562,6 +760,15 @@ function collectio_filter_invoice_show_sidebar_fn($html){
                             Saken vil automatisk overføres for oppfølging '.CONF_collectio_days_before_deadline.' dager etter forfall.
                         </small>
                     </p>';
+        }
+
+        // Status-log button (admin-only for now; see collectio_statuslog_visible())
+        if (collectio_statuslog_visible()) {
+            $card .= '<div class="mt-3">
+                        <button type="button" class="btn btn-sm btn-outline-secondary" id="collectio_statuslog_btn" data-hash="'.htmlspecialchars($row['hash']).'">
+                            <i class="hio hio-queue-list"></i> Vis statuslogg
+                        </button>
+                    </div>';
         }
         
         $card .= '    </div>

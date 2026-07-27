@@ -139,6 +139,28 @@ if (is_numeric($uid) && $_SESSION['aid']){
         echo json_encode(array("response" => "Kunne ikke hente status for sak, prøv igjen senere eller kontakt innkrever for mer informasjon."));
     
     
+    }else if ($req=="get_case_statuslog"){
+        // Full Predator status log for a case. Gated so non-admin owners only see it
+        // once collectio_case_statuslog_public is enabled (admins always allowed).
+        if (!collectio_statuslog_visible()){
+            echo json_encode(array('status'=>'error', 'message'=>'Ingen tilgang.'));
+            die();
+        }
+
+        $invoiceHash = $_REQUEST['hash'];
+        $invoiceID   = Invoice::get_id_by_hash($invoiceHash);
+        $invoiceUID  = Invoice::get_uid_by_hash($invoiceHash);
+
+        if ($invoiceUID !== $uid){
+            echo json_encode(array('status'=>'error', 'message'=>'Ingen tilgang til denne saken.'));
+            die();
+        }
+
+        $caseNo     = \Metadata::get('collectio_case_'.$invoiceID, $uid);
+        $creditorID = \Metadata::get('collectio_creditor_id', $uid);
+        echo json_encode(collectio_get_case_statuslog_response($caseNo, $creditorID));
+        die();
+
     }else if ($req=="stop_case"){
         // get invoice id from hash
         $invoiceHash = $_REQUEST['hash'];
@@ -418,6 +440,16 @@ if (is_numeric($uid) && $_SESSION['aid']){
         }
 
         echo json_encode(array('result'=>$paymentList, 'fullResult'=>$payments));
+
+    }else if ($req == "get_case_statuslog"){
+        // Full Predator status log for a case (admin viewing any user's invoice)
+        $invoiceHash = $_REQUEST['hash'];
+        $invoiceID   = Invoice::get_id_by_hash($invoiceHash);
+        $invoiceUID  = Invoice::get_uid_by_hash($invoiceHash);
+        $caseNo      = \Metadata::get('collectio_case_'.$invoiceID, $invoiceUID);
+        $creditorID  = \Metadata::get('collectio_creditor_id', $invoiceUID);
+        echo json_encode(collectio_get_case_statuslog_response($caseNo, $creditorID));
+        die();
 
     }else if ($req == "cleanup_counts"){
         echo json_encode(array(

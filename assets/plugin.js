@@ -199,6 +199,43 @@ $(function() {
         }
     });
 
+    // Show the full Predator status log in a modal
+    $('body').on('click', '#collectio_statuslog_btn', function() {
+        var hash = $(this).data('hash');
+        if (!hash) return;
+
+        show_loader();
+        $.ajax({
+            url: '/plugins/collectio/ajax/ajax.php',
+            type: 'GET',
+            dataType: 'JSON',
+            data: {
+                req: 'get_case_statuslog',
+                hash: hash
+            }
+        }).done(function(response) {
+            hide_loader();
+            if (response && response.status === 'ok') {
+                $.fn.dialogue({
+                    title: response.title || 'Statuslogg',
+                    content: response.html,
+                    large: true,
+                    closeIcon: true,
+                    buttons: [{
+                        text: 'Lukk',
+                        id: $.utils.createUUID(),
+                        click: function($modal) { $modal.dismiss(); }
+                    }]
+                });
+            } else {
+                $.fn.alert((response && response.message) || 'Kunne ikke hente statuslogg.', 'Feil');
+            }
+        }).fail(function() {
+            hide_loader();
+            $.fn.alert('Kunne ikke hente statuslogg. Prøv igjen senere.', 'Feil');
+        });
+    });
+
     
 });
 
