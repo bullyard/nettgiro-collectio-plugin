@@ -152,6 +152,78 @@ function collectio_get_case_statuslog_response($caseNo, $creditorID): array {
     return array('status' => 'ok', 'title' => $title, 'html' => $html);
 }
 
+/**
+ * Predator closure status codes (9xx) that represent an actual PAID settlement.
+ * Every other code in the 900–999 range is an administrative closure (recalled,
+ * time-barred, bankruptcy, credited, ...) where the debtor did NOT pay.
+ */
+function collectio_paid_closure_codes(): array {
+    return array(901, 902, 903, 906, 909);
+}
+
+/**
+ * Determine whether a Predator case has been CLOSED (9xx status code) and, if so,
+ * whether that closure is a real payment or an administrative closure.
+ *
+ * Closure codes live in Receipt->CaseDebtCollectionStatusCode. They can surface in
+ * the payments feed (money-based closures) or, for money-less administrative
+ * closures (e.g. 923 Foreldet, 912 Tilbakekalt), only in the status feed — so we
+ * query BOTH, using a wide activity-code range on the status feed. The 9000/9001
+ * file-upload markers are >999 and thus naturally excluded by the 900–999 range.
+ *
+ * @return array|null ['code'=>int,'paid'=>bool,'text'=>string,'date'=>string|null] or null when no closure / on error.
+ */
+function collectio_get_case_closure($caseNo, $creditorID): ?array {
+    if (empty($caseNo) || empty($creditorID)) return null;
+
+    $records = array();
+
+    // Payments feed (wide date window): money-based closures + normal payments.
+    try {
+        $paymentApi    = new \Bullyard\Predator\ExportPaymentsByFilter();
+        $paymentResult = $paymentApi->getResult($caseNo, $creditorID, '2020-01-01', date('Y-m-d'));
+        foreach (collectio_normalize_predator_payments($paymentResult) as $p) {
+            $records[] = $p;
+        }
+    } catch (\Throwable $e) {
+        // best-effort; the status feed below may still reveal the closure
+    }
+
+    // Status/activity feed (wide activity range): catches money-less closures.
+    try {
+        $statusApi    = new \Bullyard\Predator\ExportStatusByFilter();
+        $statusResult = $statusApi->getResult($caseNo, $caseNo, $creditorID, '0000', '9999');
+        foreach (collectio_normalize_predator_payments($statusResult) as $p) {
+            $records[] = $p;
+        }
+    } catch (\Throwable $e) {
+        // best-effort
+    }
+
+    $paidCodes = collectio_paid_closure_codes();
+    $closure   = null;
+
+    foreach ($records as $p) {
+        $code = isset($p->Receipt->CaseDebtCollectionStatusCode) ? (int) $p->Receipt->CaseDebtCollectionStatusCode : 0;
+        if ($code < 900 || $code > 999) continue; // only real closure codes
+
+        $ts        = strtotime($p->DateOfPayment ?? '');
+        $candidate = array(
+            'code' => $code,
+            'paid' => in_array($code, $paidCodes, true),
+            'text' => collectio_completed_case_number_to_text((string) $code),
+            'date' => $ts ? date('Y-m-d', $ts) : null,
+        );
+
+        // If several closure rows exist, a PAID closure wins over an administrative one.
+        if ($closure === null || ($candidate['paid'] && !$closure['paid'])) {
+            $closure = $candidate;
+        }
+    }
+
+    return $closure;
+}
+
 
 /* HOOKS */
 // this hook is deactivated since its now executed by the reminder
@@ -682,6 +754,9 @@ function collectio_filter_invoice_show_sidebar_fn($html){
     $invoiceID = $row['id'];
     $collectionStatus = Metadata::get('collectio_status_'.$invoiceID, $uid);
     $caseNumber = Metadata::get('collectio_case_'.$invoiceID, $uid);
+    $closureCode = Metadata::get('collectio_closure_code_'.$invoiceID, $uid);
+    $closureDate = Metadata::get('collectio_closure_date_'.$invoiceID, $uid);
+    $isPaidClosure = !empty($closureCode) && in_array((int) $closureCode, collectio_paid_closure_codes(), true);
     
     // Only show if there's a case number
     if (!empty($caseNumber)) {
@@ -703,9 +778,16 @@ function collectio_filter_invoice_show_sidebar_fn($html){
                 $statusColor = 'text-danger';
                 break;
             case 'completed':
-                $statusText = 'Oppfølging fullført';
-                $statusIcon = 'hio hio-check-circle';
-                $statusColor = 'text-success';
+                if (!empty($closureCode) && !$isPaidClosure) {
+                    // Administrative closure (case closed without payment)
+                    $statusText = 'Oppfølging avsluttet';
+                    $statusIcon = 'hio hio-x-circle';
+                    $statusColor = 'text-secondary';
+                } else {
+                    $statusText = 'Oppfølging fullført – betalt';
+                    $statusIcon = 'hio hio-check-circle';
+                    $statusColor = 'text-success';
+                }
                 break;
             case 'canceled':
                 $statusText = 'Oppfølging avbrutt';
@@ -743,6 +825,30 @@ function collectio_filter_invoice_show_sidebar_fn($html){
                         <strong>Saksnummer:</strong> 
                         <span class="text-dark">'.$caseNumber.'</span>
                     </p>';
+        }
+
+        // When the case has been closed, show the closure reason (Predator 9xx status).
+        if ($collectionStatus == 'completed' && !empty($closureCode)) {
+            $closureText = collectio_completed_case_number_to_text((string) $closureCode);
+            $closureIcon = $isPaidClosure ? 'hio hio-check-circle text-success' : 'hio hio-information-circle text-secondary';
+            $card .= '<p class="mb-2">
+                        <strong>Avslutning:</strong>
+                        <span class="text-dark"><i class="'.$closureIcon.'"></i> '.htmlspecialchars($closureText).'</span>
+                    </p>';
+            if (!empty($closureDate) && strtotime($closureDate)) {
+                $card .= '<p class="mb-2">
+                            <strong>Avsluttet dato:</strong>
+                            <span class="text-dark">'.htmlspecialchars(date('d.m.Y', strtotime($closureDate))).'</span>
+                        </p>';
+            }
+            if (!$isPaidClosure) {
+                $card .= '<p class="mb-0 text-muted">
+                            <small>
+                                <i class="hio hio-info-circle"></i>
+                                Saken ble avsluttet uten registrert betaling, og fakturaen er derfor ikke markert som betalt.
+                            </small>
+                        </p>';
+            }
         }
         
         if ($collectionStatus == 'processing') {

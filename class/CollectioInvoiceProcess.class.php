@@ -61,8 +61,14 @@ class CollectioInvoiceProcess {
         foreach ($emailList as $uid => $row) {
 
             $userinfo = Bullyard\Invoice\Invoice::get_user($uid); // Get company information
+            if (!is_array($userinfo)) {
+                echo "<hr>SKIP: no user for uid ".$uid."<br>";
+                continue;
+            }
+            $userEmail = (string) ($userinfo['email'] ?? '');
+            $userName = (string) ($userinfo['name'] ?? '');
             echo "<hr>";
-            echo "<b>Recipient: ".$uid." (".htmlentities($userinfo['email'])." [".$userinfo['email']."])</b><br>lists: ".json_encode($row)."<br><br>";
+            echo "<b>Recipient: ".$uid." (".htmlentities($userEmail)." [".$userEmail."])</b><br>lists: ".json_encode($row)."<br><br>";
             
             // echo "<pre>";
             // var_dump($row);
@@ -104,7 +110,7 @@ class CollectioInvoiceProcess {
                     $subHTML .="</td>";
                 $subHTML .="</tr>";
 
-                \LogInvoiceActions::add($uid, $l['id'], 'Collectio email notice sent', $userinfo['email']);
+                \LogInvoiceActions::add($uid, $l['id'], 'Collectio email notice sent', $userEmail);
 
             }
             $subHTML .="</table></div>";
@@ -134,7 +140,7 @@ class CollectioInvoiceProcess {
                 set('PRETITLE', "Varsel om")->
                 set('TITLE', $title)->
                 set('HTML', $html)->
-                set_recipient($userinfo['email'] ,$userinfo['name'])->
+                set_recipient($userEmail, $userName)->
                 send("");
 
                 // $mailer = new \TemplateMailer($uid, 'company', "mail_template_empty", true);
@@ -281,9 +287,11 @@ class CollectioInvoiceProcess {
        
         echo "<h1>".__FUNCTION__."</h1>\n";
 
-        // Get all invoices that are sent to collectors and have a processing status
+        // Get all invoices that are sent to collectors and have a processing status.
+        // NOTE: only select i.* (+ caseNO). Selecting ms.* here would clobber i.id/i.uid
+        // with the metadata row's own id/uid because of duplicate column names.
         $invoices = self::$db->q("SELECT 
-                    i.*, ms.*, mm.meta_data as caseNO
+                    i.*, mm.meta_data as caseNO
             FROM
                 invoice i
                     LEFT JOIN
@@ -338,79 +346,155 @@ class CollectioInvoiceProcess {
         echo "<b>".__FUNCTION__."</b><br>\n";
 
         foreach ($rows as $invoice) {
-            $invoiceID = intval($invoice['id']);
-            $invoiceUID = intval($invoice['uid']);
-            
-            // get result
-            $creditorID =  Metadata::get('collectio_creditor_id', $invoiceUID); 
-            
-            $apiResult = $this->getCaseStatus($invoice['caseNO']);
+            // A single failing case must NEVER abort the whole batch. Predator can throw
+            // uncaught errors (e.g. the base SoapClient constructor throws when the WSDL is
+            // unreachable / "task was canceled"), and the completion path touches the DB and
+            // the mailer — any of which can fail for one case. Isolate each case so the rest
+            // of the batch still runs; the failed case stays 'processing' and is retried.
+            try {
+                $invoiceID  = intval($invoice['id']);
+                $invoiceUID = intval($invoice['uid']);
+                $caseNO     = $invoice['caseNO'];
 
-            // check if the remaining value is zero
-            if ($apiResult['BalanceCapital'] === (float) 0){
-                // invoice har been collected
-                $paymentComment = "Sak løst via automatisk oppfølging.";
-                $hasRegisteredPayments = $this->invoiceHasRegisteredPayments((int) $invoice['id']);
+                $creditorID = Metadata::get('collectio_creditor_id', $invoiceUID);
 
-                if ($hasRegisteredPayments) {
-                    // Already paid in Nettgiro: add a 0-value row only for history/log context.
-                    $mysqlTime = date('Y-m-d H:i:s');
-                    self::$db->q("INSERT INTO payments (refid, uid, value, datestamp, comment) VALUES ('".$invoiceID."', '".$invoiceUID."', '0', '".$mysqlTime."', '".safe_mysql($paymentComment)."')");
-                    \LogInvoiceActions::add($invoiceUID, $invoiceID, 'Payment registered', currency_nor2(0));
-                    \update_invoice_status($invoiceID);
+                // Completion is driven by Predator's 9xx closure status codes (not restsaldo):
+                //  - a "paid" closure (901/902/903/906/909) settles the invoice in our books
+                //  - every other 9xx is an administrative closure (recalled, time-barred,
+                //    bankruptcy, credited, ...) where the debtor did NOT pay
+                // 301 partial payments are intentionally ignored here (OCR/KID already books the
+                // real partial payments in Nettgiro).
+                $closure = collectio_get_case_closure($caseNO, $creditorID);
+
+                if ($closure === null) {
+                    // No closure code yet (or the status feed was unavailable). Leave the case as
+                    // 'processing' and retry on the next run.
+                    echo "Sak (".$caseNO.") er ikke avsluttet enda (ingen 9xx-kode) eller status er utilgjengelig. Hopper over.<br>";
+                    continue;
+                }
+
+                $code = (int) $closure['code'];
+                $text = (string) $closure['text'];
+
+                // Persist closure info so the invoice sidebar ("Automatisk oppfølging") can show it.
+                Metadata::set('collectio_closure_code_'.$invoiceID, (string) $code, $invoiceUID);
+                Metadata::set('collectio_closure_date_'.$invoiceID, ($closure['date'] ?: date('Y-m-d')), $invoiceUID);
+
+                if ($closure['paid']) {
+                    $this->completePaidCase($invoice, $invoiceID, $invoiceUID, $text);
                 } else {
-                    // No prior payment in Nettgiro: register the collected amount from Collectio.
-                    $invPay = new Bullyard\Invoice\InvoicePayment($invoiceUID, $invoiceID, true);
-		            $response = $invPay->register_pay("", "", (float) $apiResult['InitialCapital'], date('d.m.Y', time()), $paymentComment);
+                    $this->completeAdministrativeCase($invoice, $invoiceID, $invoiceUID, $text);
                 }
 
-                //send an email to user.
-                $clientInfo = get_client_for_sending($invoice['recipient'], $invoiceUID);
-                $html = "<div style='-ms-text-size-adjust: none; -webkit-text-size-adjust: none; font-size: 15px; font-weight: 300; line-height: 24px; padding: 10px; text-size-adjust: none;'>
-                    Vi ønsker å informere deg om at oppfølgingssaken med id <b>".$invoice['caseNO']."</b> for faktura <b>#".$invoice['invoiceid']."</b> til <b>".htmlentities($clientInfo['clientname'])."</b> skal nå være løst. Fakturaen er nå registrert som betalt i arkivet ditt hos oss.
-                    <br/><br/>
-                    Vi vil fortsette å gi deg en pålitelig og effektiv tjeneste, og vi håper du er godt fornøyd med systemet vårt.
-                    <br/><br/>
-                    Hvis du har noen spørsmål eller bekymringer, er du velkommen til å kontakte oss når som helst.
-                    <br/><br/>
-                    Med vennlig hilsen,
-                    <br/>
-                    ".CONF_sitename."
-                </div>";
-
-                $userinfo = Bullyard\Invoice\Invoice::get_user($invoiceUID); // Get company information
-                try {
-                    $mailer = new \TemplateMailer($invoiceUID, 'company', "mail_template_empty", true);
-                    $mailer->
-                    set('PRETITLE', "")->
-                    set('TITLE', "Krav på faktura #".$invoice['invoiceid']." er avsluttet")->
-                    set('HTML', $html)->
-                    set_recipient($userinfo['email'] ,$userinfo['name'])->
-                    send("");
-
-                } catch (\Exception $e) {
-                    echo "Intern error: ".$e->getMessage()."<br>";
-                    \debug("error in ".__CLASS__."->".__FUNCTION__."()\n", $e->getMessage());
-                    die();
-                }
-
-                // update invoice row to payed, and change collectio_status_* metadata so it wont run again.
+                // Mark completed so the cron stops querying this case.
                 Metadata::set('collectio_status_'.$invoiceID, 'completed', $invoiceUID);
-                echo "Successfully updated case ".$invoice['caseNO']." invoice to completed, invoice id = ".$invoice['id']." hash = ".$invoice['hash']." <br>";
+                echo "Sak ".$caseNO." merket som completed (".$text."), faktura id = ".$invoiceID." hash = ".$invoice['hash']."<br>";
 
-                \LogInvoiceActions::add($invoiceUID, $invoiceID, 'Collectio case completed', '');
-
-            }else{
-                // nothing has happened yet
-                echo "No invoice status (".$invoice['caseNO'].") -> ".var_export($apiResult, true)." - ".var_export((float) 0, true)."<br>";
+            } catch (\Throwable $e) {
+                echo "Feil under behandling av sak (".($invoice['caseNO'] ?? '?')."), hopper over: ".$e->getMessage()."<br>";
+                \debug("CollectioInvoiceProcess::processCaseStatus sak-feil", "Sak: ".($invoice['caseNO'] ?? '?')." (faktura ".($invoice['id'] ?? '?').") - ".$e->getMessage());
             }
+        }
+    }
 
-            // Flush the output buffer to avoid timeout issues
-            // $str = ob_get_contents();
-            // echo str_pad( $str, 4096)."\n";
-            // ob_flush();
-            // flush();
-        
+    /**
+     * Paid closure (901/902/903/906/909): settle the invoice in our books and notify the user.
+     */
+    private function completePaidCase(array $invoice, int $invoiceID, int $invoiceUID, string $closureText) : void {
+        $paymentComment = "Sak løst via automatisk oppfølging (".$closureText.").";
+
+        if ($this->invoiceHasRegisteredPayments($invoiceID)) {
+            // Already paid in Nettgiro: add a 0-value row only for history/log context.
+            $this->insertZeroPaymentRow($invoiceID, $invoiceUID, $paymentComment);
+            \update_invoice_status($invoiceID);
+        } else {
+            // Settle the outstanding balance so the invoice shows as paid in our archive.
+            $remaining = (float) \invoice_remaining($invoiceID);
+            if ($remaining > 0) {
+                $invPay = new Bullyard\Invoice\InvoicePayment($invoiceUID, $invoiceID, true);
+                $invPay->register_pay("", "", $remaining, date('d.m.Y'), $paymentComment);
+            } else {
+                $this->insertZeroPaymentRow($invoiceID, $invoiceUID, $paymentComment);
+                \update_invoice_status($invoiceID);
+            }
+        }
+
+        \LogInvoiceActions::add($invoiceUID, $invoiceID, 'Collectio case completed', $closureText);
+
+        $clientInfo = get_client_for_sending($invoice['recipient'], $invoiceUID);
+        $clientName = htmlentities($clientInfo['clientname'] ?? '');
+        $html = "<div style='-ms-text-size-adjust: none; -webkit-text-size-adjust: none; font-size: 15px; font-weight: 300; line-height: 24px; padding: 10px; text-size-adjust: none;'>
+            Vi ønsker å informere deg om at oppfølgingssaken med id <b>".$invoice['caseNO']."</b> for faktura <b>#".$invoice['invoiceid']."</b> til <b>".$clientName."</b> skal nå være løst. Fakturaen er nå registrert som betalt i arkivet ditt hos oss.
+            <br/><br/>
+            Vi vil fortsette å gi deg en pålitelig og effektiv tjeneste, og vi håper du er godt fornøyd med systemet vårt.
+            <br/><br/>
+            Hvis du har noen spørsmål eller bekymringer, er du velkommen til å kontakte oss når som helst.
+            <br/><br/>
+            Med vennlig hilsen,
+            <br/>
+            ".CONF_sitename."
+        </div>";
+
+        $this->sendClosureEmail($invoiceUID, "Krav på faktura #".$invoice['invoiceid']." er avsluttet", $html);
+    }
+
+    /**
+     * Administrative closure (any 9xx except the paid codes; 9000/9001 are file markers and
+     * never reach here): the debtor did NOT pay, so we do NOT settle the invoice. We add a
+     * 0-value payment row as a history marker, notify the user with the closure reason, and
+     * let the caller mark the case completed so it is no longer queried.
+     */
+    private function completeAdministrativeCase(array $invoice, int $invoiceID, int $invoiceUID, string $closureText) : void {
+        $this->insertZeroPaymentRow($invoiceID, $invoiceUID, "Sak avsluttet hos partner uten betaling: ".$closureText.".");
+
+        \LogInvoiceActions::add($invoiceUID, $invoiceID, 'Collectio case closed', $closureText);
+
+        $clientInfo = get_client_for_sending($invoice['recipient'], $invoiceUID);
+        $clientName = htmlentities($clientInfo['clientname'] ?? '');
+        $html = "<div style='-ms-text-size-adjust: none; -webkit-text-size-adjust: none; font-size: 15px; font-weight: 300; line-height: 24px; padding: 10px; text-size-adjust: none;'>
+            Vi ønsker å informere deg om at oppfølgingssaken med id <b>".$invoice['caseNO']."</b> for faktura <b>#".$invoice['invoiceid']."</b> til <b>".$clientName."</b> nå er avsluttet hos vår samarbeidspartner.
+            <br/><br/>
+            <b>Årsak til avslutning:</b> ".htmlentities($closureText).".
+            <br/><br/>
+            Saken ble avsluttet uten registrert betaling, og fakturaen er derfor <b>ikke</b> markert som betalt hos oss. Dersom du mener dette er feil eller ønsker mer informasjon om avslutningen, kan du kontakte Collectio AS.
+            <br/><br/>
+            Med vennlig hilsen,
+            <br/>
+            ".CONF_sitename."
+        </div>";
+
+        $this->sendClosureEmail($invoiceUID, "Oppfølging av faktura #".$invoice['invoiceid']." er avsluttet", $html);
+    }
+
+    /**
+     * Insert a 0-value payment row (history/context marker) and log it on the invoice.
+     */
+    private function insertZeroPaymentRow(int $invoiceID, int $invoiceUID, string $comment) : void {
+        $mysqlTime = date('Y-m-d H:i:s');
+        self::$db->q("INSERT INTO payments (refid, uid, value, datestamp, comment) VALUES ('".$invoiceID."', '".$invoiceUID."', '0', '".$mysqlTime."', '".safe_mysql($comment)."')");
+        \LogInvoiceActions::add($invoiceUID, $invoiceID, 'Payment registered', currency_nor2(0));
+    }
+
+    /**
+     * Best-effort closure notification. A mail failure must never abort the batch, otherwise a
+     * single bad recipient would leave every following case unprocessed.
+     */
+    private function sendClosureEmail(int $invoiceUID, string $title, string $html) : void {
+        try {
+            $userinfo = Bullyard\Invoice\Invoice::get_user($invoiceUID);
+            if (!is_array($userinfo)) {
+                throw new \Exception("No user found for uid ".$invoiceUID);
+            }
+            $mailer = new \TemplateMailer($invoiceUID, 'company', "mail_template_empty", true);
+            $mailer->
+            set('PRETITLE', "")->
+            set('TITLE', $title)->
+            set('HTML', $html)->
+            set_recipient((string) ($userinfo['email'] ?? ''), (string) ($userinfo['name'] ?? ''))->
+            send("");
+        } catch (\Exception $e) {
+            echo "Intern error (e-post): ".$e->getMessage()."<br>";
+            \debug("error in ".__CLASS__."->".__FUNCTION__."()\n", $e->getMessage());
         }
     }  
 
