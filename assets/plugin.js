@@ -162,7 +162,13 @@ $(function() {
                     }
                 })
                 .done(function(response) {
-                    top.location.href = location.href;
+                    if (response && response.status === "ok") {
+                        top.location.href = location.href;
+                    } else {
+                        $.fn.alert((response && response.message) ? response.message : "Kunne ikke stoppe oppfølging.", "Feil");
+                    }
+                }).fail(function() {
+                    $.fn.alert("Kunne ikke kommunisere med server.", "Feil");
                 });
             }
         });   

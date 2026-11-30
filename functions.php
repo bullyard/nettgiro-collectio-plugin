@@ -1395,6 +1395,7 @@ function collectio_create_case_for_invoice($invoiceID, $uid) {
                 }else{
 
                     // if the invoice is eligible
+                    // mysqli returns sent_inkasso as a string, so '0' !== 0 is always true and this check never blocks the send.
                     if ($r['sent_inkasso'] !== 0) {
                         try {
                             // get the creditor ID

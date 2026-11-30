@@ -74,7 +74,7 @@ if (is_numeric($uid) && $_SESSION['aid']){
                     echo json_encode(array("status"=> "error", "message" => "Kunne ikke finne riktig faktura for innsending. Oppdater siden og prøv igjen"));
                 }
             }else{
-                echo json_encode(array("status"=> "error", "error" => "Du må godta vilkårene for å opperette konto hos vår partner før du kan sende inn saker for oppfølging."));
+                echo json_encode(array("status"=> "error", "message" => "Du må godta vilkårene for å opperette konto hos vår partner før du kan sende inn saker for oppfølging."));
             }
 
 
