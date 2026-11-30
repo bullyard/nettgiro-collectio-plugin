@@ -377,7 +377,12 @@ class CollectioInvoiceProcess {
                 $text = (string) $closure['text'];
 
                 // Persist closure info so the invoice sidebar ("Automatisk oppfølging") can show it.
+                // The status code alone can't classify paid vs administrative (Predator may leave a
+                // non-9xx activity code such as 1040 on a fully paid, closed case), so store the paid
+                // flag and the resolved reason text explicitly.
                 Metadata::set('collectio_closure_code_'.$invoiceID, (string) $code, $invoiceUID);
+                Metadata::set('collectio_closure_paid_'.$invoiceID, $closure['paid'] ? '1' : '0', $invoiceUID);
+                Metadata::set('collectio_closure_text_'.$invoiceID, $text, $invoiceUID);
                 Metadata::set('collectio_closure_date_'.$invoiceID, ($closure['date'] ?: date('Y-m-d')), $invoiceUID);
 
                 if ($closure['paid']) {

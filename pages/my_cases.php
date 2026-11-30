@@ -14,16 +14,20 @@ $db         = \DB::getInstance();
 $statusFilter = isset($_REQUEST['status']) ? preg_replace('/[^a-z]/', '', (string)$_REQUEST['status']) : 'all';
 $search       = isset($_REQUEST['q']) ? trim((string)$_REQUEST['q']) : '';
 
+// Pill colours match the case card on the invoice page (collectio_filter_invoice_show_sidebar_fn)
 $allStatuses = [
-    'queued'     => ['label' => 'I kø',          'badge' => 'warning', 'icon' => 'hio hio-clock'],
-    'processing' => ['label' => 'Under oppfølging', 'badge' => 'danger',  'icon' => 'hio hio-arrow-path'],
-    'completed'  => ['label' => 'Fullført',      'badge' => 'success', 'icon' => 'hio hio-check-circle'],
-    'recall'     => ['label' => 'Tilbakekalt',   'badge' => 'info',    'icon' => 'hio hio-arrow-uturn-left'],
-    'canceled'   => ['label' => 'Avbrutt',       'badge' => 'secondary', 'icon' => 'hio hio-x-circle'],
+    'queued'     => ['label' => 'I kø',             'pill' => 'warning'],
+    'processing' => ['label' => 'Under oppfølging', 'pill' => 'accent'],
+    'completed'  => ['label' => 'Fullført',         'pill' => 'success'],
+    'recall'     => ['label' => 'Tilbakekalt',      'pill' => ''],
+    'canceled'   => ['label' => 'Avbrutt',          'pill' => ''],
 ];
 
 $counts = array_fill_keys(array_keys($allStatuses), 0);
 $counts['all'] = 0;
+
+// A case number is only stored once Predator accepts the case, so anything else (except the queue) never reached Collectio
+$sentOrQueuedSql = "AND (ms.meta_data = 'queued' OR COALESCE(mc.meta_data, '') <> '')";
 
 $countStmt = $db->prepare("
     SELECT ms.meta_data AS status, COUNT(*) AS cnt
@@ -31,8 +35,12 @@ $countStmt = $db->prepare("
     INNER JOIN invoice i
         ON i.id = CAST(SUBSTRING(ms.meta_key, 18) AS UNSIGNED)
        AND i.uid = ms.uid
+    LEFT JOIN metadata mc
+        ON mc.uid = ms.uid
+       AND mc.meta_key = CONCAT('collectio_case_', i.id)
     WHERE ms.uid = ?
       AND ms.meta_key LIKE 'collectio\\_status\\_%'
+      $sentOrQueuedSql
     GROUP BY ms.meta_data
 ");
 $countStmt->bind_param('i', $uid);
@@ -77,6 +85,7 @@ $sql = "
        AND ls.type = 'collectio'
     WHERE ms.uid = ?
       AND ms.meta_key LIKE 'collectio\\_status\\_%'
+      $sentOrQueuedSql
 ";
 
 $params = [$uid];
@@ -114,275 +123,319 @@ while ($row = $result->fetch_assoc()) {
 $stmt->close();
 
 $hasCreditor = is_numeric($creditorID);
+$filterUrl = fn($status, $q = null) => $currentSlug.'?'.http_build_query(['go' => $curpage, 'status' => $status, 'q' => $q ?? $search]);
 
 ?>
 
-<main class="container">
-    <div class="row">
-        <div class="col-xl-12">
+<main class="container collectio-cases-page">
+    <?= page_header('Innkrevingssaker', [
+        'subtitle' => 'Fakturaer sendt til oppfølging hos Collectio AS'
+            .($hasCreditor ? ' <span class="cv-pill">Kreditor-ID '.htmlspecialchars((string) $creditorID).'</span>' : ''),
+        'back' => [$currentSlug.'?go=portal', 'Oversikten'],
+        'actions' => [
+            ['label' => 'Kontakt Collectio', 'icon' => 'envelope', 'url' => 'mailto:post@collectio.no'],
+            ['label' => '22 80 62 90', 'icon' => 'phone', 'url' => 'tel:+4722806290'],
+        ],
+        'mobile_menu' => false,
+    ]) ?>
 
-            <div class="row align-items-center mainTitleRow">
-                <div class="col-sm-8 mt-2">
-                    <h3 class="mt-0">
-                        <i class="hio hio-shield-check"></i> Innkrevingssaker
-                    </h3>
-                    <p class="text-muted mb-0">
-                        Oversikt over alle fakturaer som er sendt til automatisk oppfølging hos Collectio AS
-                        <?php if ($hasCreditor): ?>
-                            <span class="badge badge-light border ml-2">Kreditor-ID: <b><?=htmlspecialchars((string)$creditorID)?></b></span>
-                        <?php endif; ?>
-                    </p>
-                </div>
-                <div class="col-sm-4 text-sm-right mt-2">
-                    <a href="mailto:post@collectio.no" class="btn btn-sm btn-outline-primary">
-                        <i class="hio hio-envelope"></i> Kontakt Collectio
-                    </a>
-                    <a href="tel:+4722806290" class="btn btn-sm btn-outline-primary">
-                        <i class="hio hio-phone"></i> 22 80 62 90
-                    </a>
-                </div>
+    <?php if (!$hasCreditor): ?>
+        <div class="cv-alert cv-alert--warning">
+            <i class="hio hio-exclamation-triangle"></i>
+            <div>
+                <strong>Inkassotjenesten er ikke aktivert</strong>
+                <small>Du må <a href="#" class="collectio_accept_terms">godta vilkår og betingelser</a> for å aktivere automatisk oppfølging med purring og inkasso.</small>
             </div>
+        </div>
+    <?php endif; ?>
 
-            <?php if (!$hasCreditor): ?>
-                <div class="mt-3">
-                    <?php AlertHelper::al(
-                        'Inkassotjenesten er ikke aktivert',
-                        'Du må godta <a href="#" class="collectio_accept_terms">vilkår og betingelser</a> for å aktivere automatisk oppfølging (purring/inkasso).',
-                        'warning', '!'
-                    ); ?>
-                </div>
-            <?php endif; ?>
-
-            <!-- Status filter pills -->
-            <nav class="collectio-filter-pills mt-4 mb-3" aria-label="Filtrer etter status">
-                <?php
-                $summary = [
-                    'all' => ['label' => 'Alle', 'dot' => null],
-                ] + array_map(function($s){
-                    return ['label' => $s['label'], 'dot' => $s['badge']];
-                }, $allStatuses);
-
-                foreach ($summary as $key => $meta):
-                    $isActive = ($statusFilter === $key);
-                    $count    = $counts[$key] ?? 0;
-                    $qs       = http_build_query(['go' => $curpage, 'status' => $key, 'q' => $search]);
-                ?>
-                    <a href="<?=$currentSlug?>?<?=$qs?>" class="collectio-pill <?=$isActive ? 'is-active' : ''?>">
-                        <?php if (!empty($meta['dot'])): ?>
-                            <span class="collectio-pill__dot collectio-pill__dot--<?=$meta['dot']?>"></span>
+    <section class="cv-card collectio-cases">
+        <div class="collectio-cases__toolbar">
+            <nav class="cv-segment collectio-cases__filter" aria-label="Filtrer etter status">
+                <?php foreach (['all' => ['label' => 'Alle', 'pill' => null]] + $allStatuses as $key => $meta): ?>
+                    <a href="<?=$filterUrl($key)?>" class="<?=$statusFilter === $key ? 'is-active' : ''?>">
+                        <?php if ($meta['pill'] !== null): ?>
+                            <span class="collectio-cases__dot<?=$meta['pill'] ? ' is-'.$meta['pill'] : ''?>"></span>
                         <?php endif; ?>
-                        <span class="collectio-pill__label"><?=$meta['label']?></span>
-                        <span class="collectio-pill__count"><?=$count?></span>
+                        <?=$meta['label']?>
+                        <span class="collectio-cases__count"><?=$counts[$key] ?? 0?></span>
                     </a>
                 <?php endforeach; ?>
             </nav>
-
-            <!-- Filter form -->
-            <form method="get" action="" class="mt-1 mb-3">
+            <form method="get" action="" class="cv-search collectio-cases__search" role="search">
                 <input type="hidden" name="go" value="<?=htmlspecialchars($curpage)?>">
                 <input type="hidden" name="status" value="<?=htmlspecialchars($statusFilter)?>">
-                <div class="input-group">
-                    <div class="input-group-prepend">
-                        <span class="input-group-text bg-white pill-left">
-                            <i class="hio hio-magnifying-glass text-muted"></i>
-                        </span>
-                    </div>
-                    <input type="text" name="q" value="<?=htmlspecialchars($search)?>"
-                        class="form-control border-left-0"
-                        placeholder="Søk etter fakturanummer, kundenavn eller saksnummer…">
-                    <div class="input-group-append">
-                        <?php if ($search !== ''): ?>
-                            <a href="<?=$currentSlug?>?go=<?=htmlspecialchars($curpage)?>&status=<?=htmlspecialchars($statusFilter)?>" class="btn btn-outline-secondary">
-                                <i class="hio hio-x-mark"></i>
-                            </a>
-                        <?php endif; ?>
-                        <button type="submit" class="btn btn-primary">Søk</button>
-                    </div>
-                </div>
+                <i class="hio hio-magnifying-glass"></i>
+                <input type="search" name="q" value="<?=htmlspecialchars($search)?>" placeholder="Søk faktura, kunde eller saksnr." aria-label="Søk i saker">
+                <?php if ($search !== ''): ?>
+                    <a href="<?=$filterUrl($statusFilter, '')?>" class="collectio-cases__clear" aria-label="Nullstill søk"><i class="hio hio-x-mark"></i></a>
+                <?php endif; ?>
             </form>
-
-            <!-- Table -->
-            <div class="card card-subtle bg-white border-0 shadow-sm">
-                <div class="card-body p-0">
-                    <?php if (empty($cases)): ?>
-                        <div class="text-center py-5">
-                            <i class="hio hio-inbox text-muted mb-3" style="font-size: 3rem;"></i>
-                            <h5 class="text-muted">Ingen saker funnet</h5>
-                            <p class="text-muted mb-0">
-                                <?= $search !== '' || $statusFilter !== 'all'
-                                    ? 'Prøv å endre filteret eller søket.'
-                                    : 'Du har ingen innkrevingssaker ennå.' ?>
-                            </p>
-                        </div>
-                    <?php else: ?>
-                        <div class="table-responsive">
-                            <table class="table table-hover mb-0 collectio-cases-table">
-                                <thead class="thead-light">
-                                    <tr>
-                                        <th>Saksnr.</th>
-                                        <th>Faktura</th>
-                                        <th>Kunde</th>
-                                        <th class="text-right">Beløp</th>
-                                        <th>Forfall</th>
-                                        <th>Opprettet</th>
-                                        <th>Status</th>
-                                        <th class="text-right">Handlinger</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                <?php foreach ($cases as $case):
-                                    $caseStatus = $case['case_status'];
-                                    $meta       = $allStatuses[$caseStatus] ?? ['label' => $caseStatus, 'badge' => 'secondary', 'icon' => 'hio hio-question-mark-circle'];
-                                    $hash       = $case['hash'];
-                                    $caseNo     = $case['case_no'];
-                                    $invoiceUrl = $currentSlug . '?go=showinvoice&hash=' . urlencode($hash);
-                                    $clientUrl  = $case['client_id'] ? $currentSlug . '?go=client&id=' . (int)$case['client_id'] : null;
-                                ?>
-                                    <tr data-hash="<?=htmlspecialchars($hash)?>" data-status="<?=htmlspecialchars($caseStatus)?>">
-                                        <td>
-                                            <?php if (!empty($caseNo)): ?>
-                                                <span class="text-dark font-weight-bold"><?=htmlspecialchars($caseNo)?></span>
-                                            <?php else: ?>
-                                                <span class="text-muted">—</span>
-                                            <?php endif; ?>
-                                        </td>
-                                        <td>
-                                            <a href="<?=$invoiceUrl?>" class="text-primary">#<?=htmlspecialchars($case['invoiceid'])?></a>
-                                        </td>
-                                        <td>
-                                            <?php if ($clientUrl): ?>
-                                                <a href="<?=$clientUrl?>" class="text-dark"><?=htmlspecialchars($case['client_name'] ?? 'Ukjent')?></a>
-                                            <?php else: ?>
-                                                <span class="text-muted"><?=htmlspecialchars($case['client_name'] ?? '—')?></span>
-                                            <?php endif; ?>
-                                        </td>
-                                        <td class="text-right">
-                                            <?=currency_nor2((float)$case['value'])?>
-                                            <?php if ((float)$case['last_value'] > 0 && (float)$case['last_value'] !== (float)$case['value']): ?>
-                                                <br><small class="text-muted">Rest: <?=currency_nor2((float)$case['last_value'])?></small>
-                                            <?php endif; ?>
-                                        </td>
-                                        <td><small><?=format_time_form($case['duedate'])?></small></td>
-                                        <td><small><?=format_time_form($case['status_datestamp'])?></small></td>
-                                        <td>
-                                            <span class="badge badge-<?=$meta['badge']?>">
-                                                <i class="<?=$meta['icon']?>"></i> <?=$meta['label']?>
-                                            </span>
-                                            <div class="collectio-status-live small text-muted mt-1 d-none"></div>
-                                        </td>
-                                        <td class="text-right">
-                                            <?php $ddId = 'dropdownCaseActions_'.(int)$case['id']; ?>
-                                            <div class="dropdown dropdown-config">
-                                                <button class="btn btn-sm dropdown-toggle" type="button" id="<?=$ddId?>" data-toggle="dropdown" aria-haspopup="true" aria-expanded="false">
-                                                    <i class="hio hio-ellipsis-horizontal"></i>
-                                                </button>
-                                                <div class="dropdown-menu dropdown-menu-right" aria-labelledby="<?=$ddId?>" style="min-width: 195px;">
-                                                    <a class="dropdown-item" href="<?=$invoiceUrl?>">
-                                                        <i class="hio hio-document-text"></i> Se faktura
-                                                    </a>
-                                                    <?php if ($clientUrl): ?>
-                                                        <a class="dropdown-item" href="<?=$clientUrl?>">
-                                                            <i class="hio hio-identification"></i> Se kunde
-                                                        </a>
-                                                    <?php endif; ?>
-
-                                                    <?php if ($caseStatus === 'processing' && !empty($caseNo)): ?>
-                                                        <?php /*
-                                                        <div class="dropdown-divider"></div>
-                                                        <a class="dropdown-item collectio-get-status" href="#" data-hash="<?=htmlspecialchars($hash)?>">
-                                                            <i class="hio hio-arrow-path"></i> Hent gjeldende status
-                                                        </a>
-                                                        <a class="dropdown-item text-danger collectio-recall-case" href="#" data-hash="<?=htmlspecialchars($hash)?>" data-case="<?=htmlspecialchars($caseNo)?>">
-                                                            <i class="hio hio-arrow-uturn-left"></i> Tilbakekall sak
-                                                        </a>
-                                                        */ ?>
-                                                    <?php endif; ?>
-
-                                                    <?php if ($caseStatus === 'queued'): ?>
-                                                        <div class="dropdown-divider"></div>
-                                                        <a class="dropdown-item text-danger collectio-stop-case" href="#" data-hash="<?=htmlspecialchars($hash)?>">
-                                                            <i class="hio hio-x-circle"></i> Stopp oppfølging
-                                                        </a>
-                                                    <?php endif; ?>
-                                                </div>
-                                            </div>
-                                        </td>
-                                    </tr>
-                                <?php endforeach; ?>
-                                </tbody>
-                            </table>
-                        </div>
-                    <?php endif; ?>
-                </div>
-            </div>
-
-            <div class="mt-3 small text-muted">
-                <i class="hio hio-information-circle"></i>
-                Saker er kun synlige her dersom oppfølgingsstatus er registrert.
-                Tilbakekall og status oppdateres direkte mot Collectio AS.
-            </div>
-
         </div>
-    </div>
+
+        <?php if (empty($cases)): ?>
+            <div class="clients-empty">
+                <i class="hio hio-inbox"></i>
+                <strong>Ingen saker funnet</strong>
+                <span><?= $search !== '' || $statusFilter !== 'all' ? 'Prøv å endre filteret eller søket.' : 'Du har ingen innkrevingssaker ennå.' ?></span>
+            </div>
+        <?php else: ?>
+            <div class="collectio-case collectio-case--head" aria-hidden="true">
+                <span>Kunde</span>
+                <span class="collectio-case__facts"><span>Saksnr.</span><span>Forfall</span><span>Sendt</span></span>
+                <span class="collectio-case__amount">Beløp</span>
+                <span>Status</span>
+            </div>
+            <ul class="collectio-cases__list">
+                <?php foreach ($cases as $case):
+                    $caseStatus = $case['case_status'];
+                    $meta       = $allStatuses[$caseStatus] ?? ['label' => $caseStatus, 'pill' => ''];
+                    $hash       = $case['hash'];
+                    $caseNo     = $case['case_no'];
+                    $invoiceUrl = $currentSlug . '?go=showinvoice&hash=' . urlencode($hash);
+                    $clientUrl  = $case['client_id'] ? $currentSlug . '?go=client&id=' . (int)$case['client_id'] : null;
+                    $ddId       = 'dropdownCaseActions_'.(int)$case['id'];
+                ?>
+                    <li class="collectio-case" data-hash="<?=htmlspecialchars($hash)?>" data-status="<?=htmlspecialchars($caseStatus)?>">
+                        <div class="collectio-case__client">
+                            <?php if ($clientUrl): ?>
+                                <a href="<?=$clientUrl?>" class="collectio-case__name"><?=htmlspecialchars($case['client_name'] ?? 'Ukjent')?></a>
+                            <?php else: ?>
+                                <span class="collectio-case__name"><?=htmlspecialchars($case['client_name'] ?? '—')?></span>
+                            <?php endif; ?>
+                            <a href="<?=$invoiceUrl?>" class="collectio-case__invoice">Faktura #<?=htmlspecialchars($case['invoiceid'])?></a>
+                        </div>
+                        <div class="collectio-case__facts">
+                            <span><small>Sak</small> <b><?= !empty($caseNo) ? htmlspecialchars($caseNo) : '—' ?></b></span>
+                            <span><small>Forfall</small> <?=format_time_form($case['duedate'])?></span>
+                            <span><small>Sendt</small> <?=format_time_form($case['status_datestamp'])?></span>
+                        </div>
+                        <div class="collectio-case__amount">
+                            <b>NOK <?=currency_nor2((float)$case['value'])?></b>
+                            <?php if ((float)$case['last_value'] > 0 && (float)$case['last_value'] !== (float)$case['value']): ?>
+                                <small>Rest NOK <?=currency_nor2((float)$case['last_value'])?></small>
+                            <?php endif; ?>
+                        </div>
+                        <div class="collectio-case__status">
+                            <span class="cv-pill<?=$meta['pill'] ? ' cv-pill--'.$meta['pill'] : ''?>"><span class="cv-pill__dot"></span><?=htmlspecialchars($meta['label'])?></span>
+                            <div class="collectio-status-live d-none"></div>
+                        </div>
+                        <div class="collectio-case__actions dropdown dropdown-config">
+                            <button class="row-menu-btn" type="button" id="<?=$ddId?>" data-toggle="dropdown" aria-haspopup="true" aria-expanded="false" aria-label="Flere valg">
+                                <i class="hio hio-ellipsis-horizontal"></i>
+                            </button>
+                            <div class="dropdown-menu dropdown-menu-right" aria-labelledby="<?=$ddId?>" style="min-width: 195px;">
+                                <a class="dropdown-item" href="<?=$invoiceUrl?>">
+                                    <i class="hio hio-document-text"></i> Se faktura
+                                </a>
+                                <?php if ($clientUrl): ?>
+                                    <a class="dropdown-item" href="<?=$clientUrl?>">
+                                        <i class="hio hio-identification"></i> Se kunde
+                                    </a>
+                                <?php endif; ?>
+
+                                <?php if ($caseStatus === 'processing' && !empty($caseNo)): ?>
+                                    <?php /*
+                                    <div class="dropdown-divider"></div>
+                                    <a class="dropdown-item collectio-get-status" href="#" data-hash="<?=htmlspecialchars($hash)?>">
+                                        <i class="hio hio-arrow-path"></i> Hent gjeldende status
+                                    </a>
+                                    <a class="dropdown-item text-danger collectio-recall-case" href="#" data-hash="<?=htmlspecialchars($hash)?>" data-case="<?=htmlspecialchars($caseNo)?>">
+                                        <i class="hio hio-arrow-uturn-left"></i> Tilbakekall sak
+                                    </a>
+                                    */ ?>
+                                <?php endif; ?>
+
+                                <?php if ($caseStatus === 'queued'): ?>
+                                    <div class="dropdown-divider"></div>
+                                    <a class="dropdown-item text-danger collectio-stop-case" href="#" data-hash="<?=htmlspecialchars($hash)?>">
+                                        <i class="hio hio-x-circle"></i> Stopp oppfølging
+                                    </a>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+                    </li>
+                <?php endforeach; ?>
+            </ul>
+        <?php endif; ?>
+    </section>
+
+    <p class="collectio-cases__note">
+        <i class="hio hio-information-circle"></i>
+        Saker vises her når oppfølgingen har fått en status. Status og tilbakekall oppdateres direkte mot Collectio AS.
+    </p>
 </main>
 
 <style>
-    .collectio-cases-table th { font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
-    .collectio-cases-table td { vertical-align: middle; }
-
-    /* Minimal status filter pills */
-    .collectio-filter-pills {
+    .collectio-cases {
+        overflow: visible;
+    }
+    .collectio-cases__toolbar {
         display: flex;
         flex-wrap: wrap;
-        gap: 6px;
-        margin: 0;
+        align-items: center;
+        justify-content: space-between;
+        gap: .75rem;
+        padding: 1rem 1.1rem;
+        border-bottom: 1px solid var(--cv-border);
     }
-    .collectio-pill {
+    .collectio-cases__filter {
+        flex-wrap: wrap;
+        max-width: 100%;
+    }
+    .collectio-cases__filter a {
         display: inline-flex;
         align-items: center;
-        gap: 8px;
-        padding: 6px 12px;
-        border-radius: 999px;
-        background: rgba(0, 0, 0, 0.04);
-        color: #1d1d1f;
-        font-size: 13px;
-        font-weight: 500;
-        line-height: 1;
-        text-decoration: none;
-        transition: background-color .15s ease, color .15s ease;
+        gap: .4rem;
         white-space: nowrap;
     }
-    .collectio-pill:hover,
-    .collectio-pill:focus {
-        background: rgba(0, 0, 0, 0.08);
-        color: #1d1d1f;
-        text-decoration: none;
-    }
-    .collectio-pill.is-active {
-        background: #1d1d1f;
-        color: #fff;
-    }
-    .collectio-pill__count {
+    .collectio-cases__count {
+        font-size: .75rem;
         font-variant-numeric: tabular-nums;
-        font-weight: 500;
-        font-size: 12px;
-        color: rgba(0, 0, 0, 0.45);
+        color: var(--cv-text-subtle);
     }
-    .collectio-pill.is-active .collectio-pill__count {
-        color: rgba(255, 255, 255, 0.75);
-    }
-    .collectio-pill__dot {
+    .collectio-cases__dot {
         width: 6px;
         height: 6px;
         border-radius: 50%;
-        background: #8e8e93;
-        flex-shrink: 0;
+        background: var(--cv-text-subtle);
     }
-    .collectio-pill__dot--warning   { background: #f5a623; }
-    .collectio-pill__dot--danger    { background: #ff3b30; }
-    .collectio-pill__dot--success   { background: #34c759; }
-    .collectio-pill__dot--info      { background: #007aff; }
-    .collectio-pill__dot--secondary { background: #a0a0a5; }
+    .collectio-cases__dot.is-warning { background: var(--cv-warning); }
+    .collectio-cases__dot.is-accent  { background: var(--cv-accent); }
+    .collectio-cases__dot.is-success { background: var(--cv-success); }
+    .collectio-cases__search {
+        flex: 0 1 18rem;
+    }
+    .collectio-cases__clear {
+        display: inline-flex;
+        color: var(--cv-text-subtle);
+    }
+    .collectio-cases__list {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+    }
+
+    /* Rows: client, case facts, amount, status, menu */
+    .collectio-case {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 21rem 8.5rem 9.5rem 28px;
+        align-items: center;
+        gap: 1rem;
+        padding: .8rem 1.1rem;
+        border-bottom: 1px solid var(--cv-border);
+        font-size: .875rem;
+    }
+    .collectio-cases__list .collectio-case:last-child {
+        border-bottom: 0;
+    }
+    .collectio-cases__list .collectio-case:hover {
+        background: #f8fafc;
+    }
+    .collectio-case--head {
+        padding-top: .6rem;
+        padding-bottom: .6rem;
+        background: #fbfcfd;
+        font-size: .6875rem;
+        font-weight: 600;
+        letter-spacing: .06em;
+        text-transform: uppercase;
+        color: var(--cv-text-subtle);
+    }
+    .collectio-case__client {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+    }
+    .collectio-case__name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-weight: 600;
+        color: var(--cv-text);
+    }
+    .collectio-case__invoice {
+        font-size: .8125rem;
+        color: var(--cv-accent);
+    }
+    .collectio-case__facts {
+        display: grid;
+        grid-template-columns: 7rem 1fr 1fr;
+        gap: 1rem;
+        font-variant-numeric: tabular-nums;
+        color: var(--cv-text-muted);
+    }
+    .collectio-case__facts b {
+        font-weight: 600;
+        color: var(--cv-text);
+    }
+    .collectio-case__facts small {
+        display: none;
+    }
+    .collectio-case__amount {
+        display: flex;
+        flex-direction: column;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+    }
+    .collectio-case__amount b {
+        font-weight: 600;
+    }
+    .collectio-case__amount small,
+    .collectio-status-live {
+        font-size: .75rem;
+        color: var(--cv-text-muted);
+    }
+    .collectio-case__actions {
+        justify-self: end;
+    }
+    .collectio-cases__note {
+        display: flex;
+        gap: .4rem;
+        margin: .75rem 0 0;
+        font-size: .75rem;
+        color: var(--cv-text-muted);
+    }
+
+    @media (max-width: 991.98px) {
+        .collectio-case {
+            grid-template-columns: minmax(0, 1fr) auto 28px;
+            grid-template-areas:
+                "client amount actions"
+                "facts status actions";
+            gap: .35rem .75rem;
+        }
+        .collectio-case--head {
+            display: none;
+        }
+        .collectio-case__client  { grid-area: client; }
+        .collectio-case__facts   { grid-area: facts; }
+        .collectio-case__amount  { grid-area: amount; }
+        .collectio-case__status  { grid-area: status; align-self: start; justify-self: end; text-align: right; }
+        .collectio-case__actions { grid-area: actions; align-self: center; }
+        .collectio-case__facts {
+            display: flex;
+            flex-wrap: wrap;
+            gap: .1rem .75rem;
+            font-size: .75rem;
+        }
+        .collectio-case__facts small {
+            display: inline;
+            color: var(--cv-text-subtle);
+        }
+        .collectio-cases__search {
+            flex: 1 1 100%;
+        }
+    }
+    @media (max-width: 575.98px) {
+        .collectio-cases__toolbar {
+            padding: .85rem;
+        }
+        .collectio-cases__filter a {
+            padding: .3rem .55rem;
+        }
+    }
 </style>
 
 <script>
@@ -396,8 +449,7 @@ $(function () {
         e.preventDefault();
         const $link  = $(this);
         const hash   = $link.data('hash');
-        const $row   = $link.closest('tr');
-        const $live  = $row.find('.collectio-status-live');
+        const $live  = $link.closest('.collectio-case').find('.collectio-status-live');
 
         disable($link);
         $live.removeClass('d-none').html('<i class="spinner-border spinner-border-sm mr-1"></i> Henter status…');

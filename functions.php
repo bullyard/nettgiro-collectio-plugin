@@ -162,14 +162,30 @@ function collectio_paid_closure_codes(): array {
 }
 
 /**
- * Determine whether a Predator case has been CLOSED (9xx status code) and, if so,
- * whether that closure is a real payment or an administrative closure.
+ * Interpret a Predator boolean-ish flag (SOAP may hand us a real bool, an int, or a
+ * "true"/"1" string) as a strict true.
+ */
+function collectio_predator_flag_true($value): bool {
+    if (is_bool($value)) return $value;
+    if (is_int($value))  return $value === 1;
+    if (is_string($value)) return in_array(strtolower(trim($value)), array('1', 'true'), true);
+    return false;
+}
+
+/**
+ * Determine whether a Predator case has been CLOSED and, if so, whether that closure
+ * is a real payment or an administrative closure.
  *
- * Closure codes live in Receipt->CaseDebtCollectionStatusCode. They can surface in
- * the payments feed (money-based closures) or, for money-less administrative
- * closures (e.g. 923 Foreldet, 912 Tilbakekalt), only in the status feed — so we
- * query BOTH, using a wide activity-code range on the status feed. The 9000/9001
- * file-upload markers are >999 and thus naturally excluded by the 900–999 range.
+ * A closure is recognised from EITHER:
+ *   - a 9xx code in Receipt->CaseDebtCollectionStatusCode (administrative closures such
+ *     as 923 Foreldet / 912 Tilbakekalt only ever surface this way, in the status feed), OR
+ *   - Receipt->CaseClosed / InformationType = "FullyPaid" in the payments feed. This is
+ *     essential because Predator frequently leaves CaseDebtCollectionStatusCode at the last
+ *     ACTIVITY code (e.g. 1040 "Inkassovarsel sendt") even on a fully paid, closed case —
+ *     so the status code alone is NOT a reliable closed/paid signal.
+ *
+ * We query BOTH feeds: payments (wide date window, money-based closures + CaseClosed flag)
+ * and status (wide activity range, money-less administrative closures).
  *
  * @return array|null ['code'=>int,'paid'=>bool,'text'=>string,'date'=>string|null] or null when no closure / on error.
  */
@@ -204,14 +220,36 @@ function collectio_get_case_closure($caseNo, $creditorID): ?array {
     $closure   = null;
 
     foreach ($records as $p) {
-        $code = isset($p->Receipt->CaseDebtCollectionStatusCode) ? (int) $p->Receipt->CaseDebtCollectionStatusCode : 0;
-        if ($code < 900 || $code > 999) continue; // only real closure codes
+        $receipt    = $p->Receipt ?? null;
+        $statusCode = isset($receipt->CaseDebtCollectionStatusCode) ? (int) $receipt->CaseDebtCollectionStatusCode : 0;
+        $is9xx      = ($statusCode >= 900 && $statusCode <= 999); // 9000/9001 file markers are >999
+        $caseClosed = collectio_predator_flag_true($receipt->CaseClosed ?? null);
+        $fullyPaid  = isset($p->InformationType) && strcasecmp((string) $p->InformationType, 'FullyPaid') === 0;
 
-        $ts        = strtotime($p->DateOfPayment ?? '');
+        // Not a closure record → skip (this also drops 301 partials, which we ignore).
+        if (!$is9xx && !$caseClosed && !$fullyPaid) continue;
+
+        // Paid when Predator says fully paid, a paid 9xx code is present, or the case is
+        // closed with capital actually paid. Everything else that is merely "closed" is an
+        // administrative closure (no debtor payment).
+        $capitalPaid = isset($p->Capital) ? (float) $p->Capital : 0.0;
+        $paid = $fullyPaid
+            || in_array($statusCode, $paidCodes, true)
+            || ($caseClosed && $capitalPaid > 0);
+
+        // Human-readable reason: prefer the real 9xx description; otherwise describe the
+        // outcome, since the raw activity code (e.g. 1040) is not a meaningful closure reason.
+        if ($is9xx) {
+            $text = collectio_completed_case_number_to_text((string) $statusCode);
+        } else {
+            $text = $paid ? 'Betalt og avsluttet' : 'Avsluttet hos inkassobyrå';
+        }
+
+        $ts        = strtotime($receipt->CaseDebtCollectionClosingDate ?? ($p->DateOfPayment ?? ''));
         $candidate = array(
-            'code' => $code,
-            'paid' => in_array($code, $paidCodes, true),
-            'text' => collectio_completed_case_number_to_text((string) $code),
+            'code' => $statusCode,
+            'paid' => $paid,
+            'text' => $text,
             'date' => $ts ? date('Y-m-d', $ts) : null,
         );
 
@@ -270,7 +308,7 @@ function collectio_invoice_option_checkbox_fn($uid, $invoiceType){
                         } 
                     }else{ 
                         echo "<div id='infoPluginAcceptTerms' class='collapse mt-2'>";
-                            AlertHelper::al('Aktiver purring og Inkasso', 'For å kunne aktivere oppfølging av dine saker må du først <a href="#" class="collectio_accept_terms"> godta vilkår og betingelser</a>.', 'warning', '?', false);
+                            AlertHelper::al('Aktiver purring og Inkasso', 'For å kunne aktivere oppfølging av dine saker må du først <a href="#" onclick="return false;" class="collectio_accept_terms"> godta vilkår og betingelser</a>.', 'warning', '?', false);
                         echo "</div>";
                     }
                 ?>
@@ -289,59 +327,49 @@ function collectio_terms_fn(){
     require_once('terms.php');
 };
 
-$hooks->add_action('reminder_option_top', function(){
+// Listed last in the reminder options: the strongest step after reminders and letters
+$hooks->add_action('reminder_option_bottom', function($recommended = ''){
     global $uid;
-    $acepptedTerms = \Metadata::get('collectio_terms', $uid);
-    $CONF_collection_fee = \SubscriptionChecker::get_service_pricing($uid, 'collector_fee');
+    $fee = \SubscriptionChecker::get_service_pricing($uid, 'collector_fee');
 
-    echo "<div class='custom-control custom-radio'>
-            <input id='radioCollect' autocomplete='off' type='radio' name='sendingMethod' value='collection' class='custom-control-input' data-show='.show_infoCollection' />
-            <label for='radioCollect' class='custom-control-label'><strong>Ekstern oppfølging via partner (purring og inkasso).</strong></label>
-        </div>";
+    echo reminder_option_card([
+        'id' => 'radioCollect', 'value' => 'collection', 'show' => '.show_infoCollection', 'icon' => 'scale',
+        'title' => 'Ekstern inkasso', 'text' => 'Collectio følger opp med purring og inkasso for deg.', 'price' => $fee['price'],
+    ], $recommended);
+});
 
-        if (!empty($acepptedTerms)){
-            echo "<div class='d-none infobox show_infoCollection' style=''>
-                <div class='ml-3 p-1 pl-3 mt-2'>
-                    ".AlertHelper::get_al('','Ved overføring av sak for oppfølging tilkommer NOK <strong>'.$CONF_collection_fee['price'].'.-</strong> <small>eks. MVA</small>', 'red', '!', false)."
-                </div>
-            </div>";
-        }
-
-        echo "<hr class='border-light'>";
-
-}); 
+// Past 14 days the partner usually gets the money in fastest
+\Filter::add_filter('reminder_recommended_option', function($recommended){
+    global $daysSince;
+    return $daysSince >= 14 ? 'collection' : $recommended;
+});
 
 $hooks->add_action('reminder_option_info', function(){
     global $uid;
-    $acepptedTerms = \Metadata::get('collectio_terms', $uid);
+    $acceptedTerms = \Metadata::get('collectio_terms', $uid);
+    $fee = \SubscriptionChecker::get_service_pricing($uid, 'collector_fee');
 
-    echo "<div class='d-none infobox show_infoCollection'>
-        <h5><b>Atomatisk purring og inkasso</b></h5>
-        <hr class='spacer'>
-        Vår partner tar seg av innkrevingen og vil følge opp kunden hele veien frem til saken blir løst. 
-
-        <h6 class='mt-2'>Hvordan fungerer det?</h6>
-        <ol class='mt-1 pl-3 font-weight-bold small'>
-            <li class='font-weight-light'>Saken blir sendt inn til vår partner Collectio AS</li>
-            <li class='font-weight-light'>Saken blir umiddelbart lagt til for oppfølging</li>
-            <li class='font-weight-light'>Collectio følger opp med 1 purring og deretter til inkasso for raskere løsning</li>
-            <li class='font-weight-light'>Når saken blir løst vil du få gjelden direkte inn på konto (fratukket evnt gebyrer og andre trekk fra collectio AS) og faktura vil bli merket som betalt her hos oss</li>
-
+    echo "<div class='d-none infobox reminder-detail show_infoCollection'>
+        <h5 class='reminder-detail__title'>Ekstern inkasso via Collectio</h5>
+        <p class='reminder-detail__lead'>Vår partner Collectio AS tar over innkrevingen og følger opp kunden til saken er løst.</p>
+        <ol class='reminder-steps'>
+            <li>Saken sendes til Collectio og følges opp med en gang.</li>
+            <li>Collectio sender én purring, og deretter går saken til inkasso.</li>
+            <li>Når kunden betaler, får du pengene rett på konto, fratrukket eventuelle gebyrer og trekk fra Collectio AS.</li>
+            <li>Fakturaen blir automatisk merket som betalt her.</li>
         </ol>";
 
-        if (empty($acepptedTerms)){
-            echo "<div id='infoPluginAcceptTerms' class='mt-2'>";
-                AlertHelper::al('Aktiver purring og Inkasso', 'For å kunne aktivere oppfølging av dine saker må du først <a href="#" class="collectio_accept_terms"> godta vilkår og betingelser</a>.', 'warning', '?', false);
-            echo "</div>";
-        }else{
-            echo "<div class='form-group mt-2'>
-                <input type='button' class='btn btn-block btn-danger reminderSendButtonAlt' data-ajax='/plugins/collectio/ajax/ajax.php' value='Send til automatisk oppfølging'>
-            </div>";
-        }
+    if (empty($acceptedTerms)){
+        echo "<div id='infoPluginAcceptTerms' class='reminder-detail__warning'>
+            <i class='hio hio-exclamation-triangle'></i>
+            <span>For å sende saker til oppfølging må du først <a href='#' onclick='return false;' class='collectio_accept_terms'>godta vilkår og betingelser</a>.</span>
+        </div>";
+    }else{
+        echo "<button type='button' class='cv-btn cv-btn--primary reminder-detail__submit reminderSendButtonAlt' data-ajax='/plugins/collectio/ajax/ajax.php'>Send til Collectio · ".nok_price($fee['price'])."</button>";
+    }
 
     echo "</div>";
- 
-}); 
+});
 
 
 $hooks->add_action('after_created_invoice', 'collectio_after_created_invoice_fn');
@@ -721,7 +749,7 @@ function collectio_filter_reminder_plan_output_fn($html){
         // Add alert after the small text (before closing the pl-4 div)
         $alert_html = AlertHelper::get_al(
             'Aktiver bruk av oppfølginsplaner', 
-            'For å kunne benytte oppfølginsplaner må du først <a href="#" class="collectio_accept_terms">godta vilkår og betingelser</a>  for Inkasso.', 
+            'For å kunne benytte oppfølginsplaner må du først <a href="#" onclick="return false;" class="collectio_accept_terms">godta vilkår og betingelser</a>  for Inkasso.', 
             'warning', 
             '?', 
             false
@@ -756,134 +784,78 @@ function collectio_filter_invoice_show_sidebar_fn($html){
     $caseNumber = Metadata::get('collectio_case_'.$invoiceID, $uid);
     $closureCode = Metadata::get('collectio_closure_code_'.$invoiceID, $uid);
     $closureDate = Metadata::get('collectio_closure_date_'.$invoiceID, $uid);
-    $isPaidClosure = !empty($closureCode) && in_array((int) $closureCode, collectio_paid_closure_codes(), true);
-    
-    // Only show if there's a case number
-    if (!empty($caseNumber)) {
-        
-        // Determine status display
-        $statusText = '';
-        $statusIcon = 'hio hio-star';
-        $statusColor = 'text-muted';
-        
-        switch ($collectionStatus) {
-            case 'queued':
-                $statusText = 'I kø for oppfølging';
-                $statusIcon = 'hio hio-clock';
-                $statusColor = 'text-warning';
-                break;
-            case 'processing':
-                $statusText = 'Under oppfølging';
-                $statusIcon = 'hio hio-clock';
-                $statusColor = 'text-danger';
-                break;
-            case 'completed':
-                if (!empty($closureCode) && !$isPaidClosure) {
-                    // Administrative closure (case closed without payment)
-                    $statusText = 'Oppfølging avsluttet';
-                    $statusIcon = 'hio hio-x-circle';
-                    $statusColor = 'text-secondary';
-                } else {
-                    $statusText = 'Oppfølging fullført – betalt';
-                    $statusIcon = 'hio hio-check-circle';
-                    $statusColor = 'text-success';
-                }
-                break;
-            case 'canceled':
-                $statusText = 'Oppfølging avbrutt';
-                $statusIcon = 'hio hio-x-circle';
-                $statusColor = 'text-muted';
-                break;
-            case 'recall':
-                $statusText = 'Tilbakekalt fra oppfølging';
-                $statusIcon = 'hio hio-arrow-uturn-left';
-                $statusColor = 'text-info';
-                break;
-            default:
-                $statusText = 'Ukjent status';
-                $statusIcon = 'hio hio-exclamation-triangle';
-                $statusColor = 'text-muted';
-                break;
-        }
-        
-        $card = '<div class="card bg-white mb-3 mt-4" style="border-radius: 30px;">
-                    <div class="card-header bg-warning" style="border-radius: 30px 30px 0 0;">
-                        <h5 class="card-title mt-1 mb-0 ">
-                            <span class="text-white"><i class="hio hio-shield-check"></i> Automatisk oppfølging</span>
-                        </h5>
-                    </div>
-                    <div class="card-body">
-                        <p class="mb-2">
-                            <strong>Status:</strong> 
-                            <span class="'.$statusColor.'">
-                                <b><i class="'.$statusIcon.'"></i> '.$statusText.'</b>
-                            </span>
-                        </p>';
-        
-        if (!empty($caseNumber)) {
-            $card .= '<p class="mb-2">
-                        <strong>Saksnummer:</strong> 
-                        <span class="text-dark">'.$caseNumber.'</span>
-                    </p>';
-        }
+    $closurePaid = Metadata::get('collectio_closure_paid_'.$invoiceID, $uid);
+    $closureText = Metadata::get('collectio_closure_text_'.$invoiceID, $uid);
 
-        // When the case has been closed, show the closure reason (Predator 9xx status).
-        if ($collectionStatus == 'completed' && !empty($closureCode)) {
-            $closureText = collectio_completed_case_number_to_text((string) $closureCode);
-            $closureIcon = $isPaidClosure ? 'hio hio-check-circle text-success' : 'hio hio-information-circle text-secondary';
-            $card .= '<p class="mb-2">
-                        <strong>Avslutning:</strong>
-                        <span class="text-dark"><i class="'.$closureIcon.'"></i> '.htmlspecialchars($closureText).'</span>
-                    </p>';
-            if (!empty($closureDate) && strtotime($closureDate)) {
-                $card .= '<p class="mb-2">
-                            <strong>Avsluttet dato:</strong>
-                            <span class="text-dark">'.htmlspecialchars(date('d.m.Y', strtotime($closureDate))).'</span>
-                        </p>';
-            }
-            if (!$isPaidClosure) {
-                $card .= '<p class="mb-0 text-muted">
-                            <small>
-                                <i class="hio hio-info-circle"></i>
-                                Saken ble avsluttet uten registrert betaling, og fakturaen er derfor ikke markert som betalt.
-                            </small>
-                        </p>';
-            }
-        }
-        
-        if ($collectionStatus == 'processing') {
-            $card .= '<p class="mb-0 text-muted">
-                        <small>
-                            <i class="hio hio-info-circle"></i> 
-                            Saken følges opp av Collectio AS. 
-                            Kontakt Collectio kundeservice via <a href="mailto:post@collectio.no?subject=Gjelder%20saksnummer%3A%20'.$caseNumber.'" target="_blank">E-post</a> eller via telefon <a href="tel:+4722806290">+47 22 80 62 90</a> for spørsmål.
-                        </small>
-                    </p>';
-        } elseif ($collectionStatus == 'queued') {
-            $card .= '<p class="mb-0 text-muted">
-                        <small>
-                            <i class="hio hio-info-circle"></i> 
-                            Saken vil automatisk overføres for oppfølging '.CONF_collectio_days_before_deadline.' dager etter forfall.
-                        </small>
-                    </p>';
-        }
+    // Prefer the explicit paid flag; fall back to deriving from the code for legacy rows
+    // written before the flag existed (and before non-9xx paid closures were detected).
+    $isPaidClosure = ($closurePaid === '1' || $closurePaid === '0')
+        ? ($closurePaid === '1')
+        : (!empty($closureCode) && in_array((int) $closureCode, collectio_paid_closure_codes(), true));
 
-        // Status-log button (admin-only for now; see collectio_statuslog_visible())
-        if (collectio_statuslog_visible()) {
-            $card .= '<div class="mt-3">
-                        <button type="button" class="btn btn-sm btn-outline-secondary" id="collectio_statuslog_btn" data-hash="'.htmlspecialchars($row['hash']).'">
-                            <i class="hio hio-queue-list"></i> Vis statuslogg
-                        </button>
-                    </div>';
-        }
-        
-        $card .= '    </div>
-                 </div>';
-        
-        $html .= $card;
+    // Prefer the stored reason text; fall back to the code→text mapping for legacy rows.
+    if (empty($closureText) && !empty($closureCode)) {
+        $closureText = collectio_completed_case_number_to_text((string) $closureCode);
     }
     
-    return $html;
+    // Only show if there's a case number
+    if (empty($caseNumber)) {
+        return $html;
+    }
+
+    [$statusText, $statusPill] = match (true) {
+        $collectionStatus == 'queued' => ['I kø for oppfølging', 'warning'],
+        $collectionStatus == 'processing' => ['Under oppfølging', 'accent'],
+        $collectionStatus == 'completed' && !empty($closureCode) && !$isPaidClosure => ['Avsluttet', ''],
+        $collectionStatus == 'completed' => ['Fullført, betalt', 'success'],
+        $collectionStatus == 'canceled' => ['Avbrutt', ''],
+        $collectionStatus == 'recall' => ['Tilbakekalt', ''],
+        default => ['Ukjent status', ''],
+    };
+
+    $facts = ['Saksnummer' => htmlspecialchars((string) $caseNumber)];
+    $note = '';
+
+    // When the case has been closed, show the closure reason (resolved above from the
+    // stored text/paid flag, with a legacy code→text fallback).
+    if ($collectionStatus == 'completed' && !empty($closureText)) {
+        $facts['Avslutning'] = htmlspecialchars($closureText);
+        if (!empty($closureDate) && strtotime($closureDate)) {
+            $facts['Avsluttet'] = date('d.m.Y', strtotime($closureDate));
+        }
+        if (!$isPaidClosure) {
+            $note = 'Saken ble avsluttet uten registrert betaling, så fakturaen er ikke markert som betalt.';
+        }
+    } elseif ($collectionStatus == 'processing') {
+        $mailto = 'mailto:post@collectio.no?subject='.rawurlencode('Gjelder saksnummer: '.$caseNumber);
+        $note = 'Spørsmål om saken? Kontakt Collectio på <a href="'.htmlspecialchars($mailto).'">post@collectio.no</a> eller <a href="tel:+4722806290">+47 22 80 62 90</a>.';
+    } elseif ($collectionStatus == 'queued') {
+        $note = 'Saken overføres automatisk til Collectio '.CONF_collectio_days_before_deadline.' dager etter forfall.';
+    }
+
+    $card = '<section class="cv-card invoice-panel">
+        <div class="cv-card__header">
+            <span class="cv-card__title">Ekstern inkasso</span>
+            <span class="cv-pill'.($statusPill ? ' cv-pill--'.$statusPill : '').'"><span class="cv-pill__dot"></span>'.$statusText.'</span>
+        </div>
+        <dl class="invoice-pairs invoice-delivery__facts">';
+    foreach ($facts as $label => $value) {
+        $card .= '<div><dt>'.$label.'</dt><dd>'.$value.'</dd></div>';
+    }
+    $card .= '</dl>';
+
+    if ($note) {
+        $card .= '<p class="invoice-panel__note">'.$note.'</p>';
+    }
+
+    // Status-log button (admin-only for now; see collectio_statuslog_visible())
+    if (collectio_statuslog_visible()) {
+        $card .= '<div class="invoice-panel__footer">
+            <button type="button" class="cv-btn cv-btn--ghost" id="collectio_statuslog_btn" data-hash="'.htmlspecialchars($row['hash']).'"><i class="hio hio-queue-list"></i> Vis statuslogg</button>
+        </div>';
+    }
+
+    return $html.$card.'</section>';
 }
 
 \Filter::add_filter('filter_action_buttons_array', 'collectio_filter_action_buttons_array_fn');
@@ -1040,44 +1012,32 @@ function collectio_override_options_fn($html){
     // check if invoice has been tagged for processing
     $isInQueue = Metadata::get('collectio_status_'.$row['id'], $uid);
 
-    $CONF_collection_fee = \SubscriptionChecker::get_service_pricing($uid, 'collector_fee');
-
-    if (!empty($isInQueue) && $isInQueue == "queued"){
-
-        $output = "<div class='pl-3 pl-md-4 pt-0 card-body'>";
-            $output .= "<div class='col-12'>
-                <h4 class='card-title mt-2'>Faktura er under automatisk oppfølging.</h4>";
-            //AlertHelper::al('', "" , 'warning', '!');
-            $output .= "<hr class='spacer mt-3' />
-            </div>
-            ";
-            $output .= "
-                <div class='col-md-12'>
-                    <p><b>Saken blir automatisk overført tidligst ".CONF_collectio_days_before_deadline." dager etter forfall.</b><br>
-                    Hvis du vil hindre at saken blir fulgt opp, kan du gjøre en av følgende tre ting: </p>
-                    <ol>
-                    <li>Trykk på 'Avbryt oppfølging'-knappen</li>
-                    <li>Registrer innbetaling av hele beløpet som skyldes</li>
-                    <li>Opprett en kreditnota for fakturaen</li>
-                    </ol>
-
-                    ".(new AlertHelper('Merk at dette er en betaltjeneste', 'Dersom saken blir overført til Partner for oppfølging vil det tilkomme kostnader på NOK <strong>'.$CONF_collection_fee['price'].'.-</strong> <small>eks. MVA</small> for overføringen.', false))->icon('!')->id('collectio_show_price')->type('red')->alert(false)."
-
-                </div>";
-
-            $output .= " 
-                <div class='col-md-12 pl-md-2'>
-                    <div class='mt-3 pl-2'><small><b>Handlinger</b></small></div>
-                        <button class='btn btn-danger' id='cancel_collection_in_invoice_page' data-hash='".$row['hash']."'>Avbryt oppfølging</button><br>
-                        <!--button class='btn btn-primary mt-2' id='force_collection'>Følg opp nå</button-->
-                </div>
-                ";
-            
-        $output .= "</div>";
-        return $output;
-    }else{
-       return $html;
+    if ($isInQueue !== "queued"){
+        return $html;
     }
+
+    $fee = \SubscriptionChecker::get_service_pricing($uid, 'collector_fee');
+
+    return "<div class='reminder-options__detail reminder-status'>
+        <div class='reminder-status__head'>
+            <span class='reminder-status__icon is-warning'><i class='hio hio-clock'></i></span>
+            <div>
+                <h5 class='reminder-detail__title'>Fakturaen står i kø for ekstern inkasso</h5>
+                <p class='reminder-detail__lead'>Saken overføres automatisk til Collectio tidligst ".CONF_collectio_days_before_deadline." dager etter forfall.</p>
+            </div>
+        </div>
+        <p class='reminder-status__label'>Slik stopper du overføringen</p>
+        <ol class='reminder-steps'>
+            <li>Avbryt oppfølgingen med knappen under.</li>
+            <li>Registrer innbetaling av hele beløpet.</li>
+            <li>Opprett en kreditnota for fakturaen.</li>
+        </ol>
+        <div class='reminder-detail__warning'>
+            <i class='hio hio-exclamation-triangle'></i>
+            <span>Overføringen til Collectio koster ".nok_price($fee['price'])." eks. mva.</span>
+        </div>
+        <button type='button' class='cv-btn cv-btn--danger reminder-detail__submit' id='cancel_collection_in_invoice_page' data-hash='".htmlspecialchars($row['hash'], ENT_QUOTES)."'>Avbryt oppfølging</button>
+    </div>";
 }
 
 
@@ -1090,45 +1050,34 @@ function collectio_override_output_inkasso_sent_fn($html){
     // get metadata status 
     $caseStatus = Metadata::get('collectio_status_'.$invoiceID, $uid);
 
-    if ($caseStatus == "processing"){ 
-        // check if case has a case number
-        $caseNO = Metadata::get('collectio_case_'.$row['id'], $uid);
-        $output = "<div class='pl-3 pl-md-4 pt-0 card-body'>";
-        $output .= "<h4 class='card-title mt-2'>Kravet er under oppfølging hos Collectio AS</h4>";
-            //AlertHelper::al('', "" , 'warning', '!');
-            $output .=  "<hr class='spacer mt-3' />";
-            $output .=  "<p>Din sak har ekstern saksnummer: <b>".$caseNO."</b> og er under behandling hos vår partner. <br>Ta kontakt med Collectio kundeservice via 
-                <a href='mailto:post@collectio.no?subject=Gjelder%20saksnummer%3A%20".$caseNO."' target='_blank'>E-post</a> eller via telefon <a href='tel:+4722806290'>+47 22 80 62 90</a> for spørsmål.</p>";
-            
-            // get status
-            // $creditorID = Metadata::get('collectio_creditor_id', $uid); 
-            // $obj = new GetInvoiceRemainingAmountByClientAndInvoiceNumber();
-            // $resp = $obj->getRemaining($row['invoiceid'], $creditorID);
-            
-            $output .=  " 
-               
-                <div class='mt-3 pl-2'>
-                    <small class='text-muted d-block mb-1'><b>Status</b></small>
-                    <div class='d-flex flex-wrap align-items-center gap-2'>
-                        <div class='py-2 px-4 rounded badge badge-warning text-dark mb-2 mb-sm-0 d-none' id='collectio_remaining_response' data-collectio-hash='".htmlspecialchars($row['hash'], ENT_QUOTES)."'>
-                            <span class='status-text'></span>
-                        </div>
-                        <button type='button' class='btn btn-sm btn-outline-primary d-inline-flex align-items-center' id='collectio_load_status_btn' data-hash='".htmlspecialchars($row['hash'], ENT_QUOTES)."'>
-                            <i class='hio hio-refresh mr-1'></i><span>Hent status</span>
-                        </button>
-                    </div>
-                </div>
-                <style>
-                    .reminder-options-help-button {
-                       display: none !important;
-                    }
-                </style>
-                ";
-            
-        $output .=  "</div>";
-        return $output;
+    if ($caseStatus != "processing"){
+        return $html;
     }
-    return $html;   
+
+    $caseNumber = (string) Metadata::get('collectio_case_'.$invoiceID, $uid);
+    $caseNo = htmlspecialchars($caseNumber, ENT_QUOTES);
+    $mailto = 'mailto:post@collectio.no?subject='.rawurlencode('Gjelder saksnummer: '.$caseNumber);
+    $hash = htmlspecialchars($row['hash'], ENT_QUOTES);
+
+    return "<div class='reminder-options__detail reminder-status'>
+        <div class='reminder-status__head'>
+            <span class='reminder-status__icon'><i class='hio hio-scale'></i></span>
+            <div>
+                <h5 class='reminder-detail__title'>Kravet følges opp av Collectio AS</h5>
+                <p class='reminder-detail__lead'>Collectio håndterer saken til den er løst. Fakturaen merkes som betalt her når kunden har betalt.</p>
+            </div>
+        </div>
+        <dl class='reminder-detail__facts'>
+            <dt>Saksnummer</dt>
+            <dd>{$caseNo}</dd>
+            <dt>Status</dt>
+            <dd>
+                <span class='reminder-status__response d-none' id='collectio_remaining_response' data-collectio-hash='{$hash}'></span>
+                <button type='button' class='reminder-detail__toggle reminder-status__fetch' id='collectio_load_status_btn' data-hash='{$hash}'><i class='hio hio-arrow-path'></i> Hent status</button>
+            </dd>
+        </dl>
+        <p class='reminder-status__contact'>Spørsmål om saken? Kontakt Collectio på <a href='".htmlspecialchars($mailto, ENT_QUOTES)."'>post@collectio.no</a> eller <a href='tel:+4722806290'>+47 22 80 62 90</a>.</p>
+    </div>";
 }
 
 \Filter::add_filter('filter_html_price_list', 'collectio_filter_html_price_list_fn');
@@ -1946,7 +1895,10 @@ function collectio_cleanup_delete_batch(array $targets, bool $onlyFollowup = fal
 /* Per-foretak page: list all collection cases for the active company */
 Pages::register_page('collectio_my_cases', $_SERVER['DOCUMENT_ROOT'].'/plugins/collectio/pages/my_cases.php');
 
-\Filter::add_filter('filter_add_company_menu_element', 'collectio_filter_add_company_menu_element_fn');
+\Filter::add_filter('filter_page_white_list', fn(array $pages) => [...$pages, 'collectio_my_cases']);
+\Filter::add_filter('filter_page_titles', fn(array $titles) => $titles + ['collectio_my_cases' => 'Innkrevingssaker']);
+
+\Filter::add_filter('filter_add_company_menu_element_before_marketplace', 'collectio_filter_add_company_menu_element_fn');
 function collectio_filter_add_company_menu_element_fn($html){
     $slug = \Slug::get_slug();
     return $html.'
@@ -1958,7 +1910,7 @@ function collectio_filter_add_company_menu_element_fn($html){
     </li>';
 }
 
-\Filter::add_filter('filter_add_company_menu_element_mobile', 'collectio_filter_add_company_menu_element_mobile_fn');
+\Filter::add_filter('filter_add_company_menu_element_before_marketplace_mobile', 'collectio_filter_add_company_menu_element_mobile_fn');
 function collectio_filter_add_company_menu_element_mobile_fn($html){
     $slug = \Slug::get_slug();
     global $curpage;

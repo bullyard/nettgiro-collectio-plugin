@@ -95,7 +95,7 @@ $(function() {
         });
     }
 
-    $('body').on('click', '#reminderOptions .reminderSendButtonAlt', function(e) {
+    $('body').on('click', '#reminderSend .reminderSendButtonAlt', function(e) {
 		var url = $(this).data('ajax') || 'ajax/invoiceReq.php';
 		
 		invoice_sendToCollection('#reminderSend', url);
