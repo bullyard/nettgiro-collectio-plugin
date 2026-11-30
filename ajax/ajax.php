@@ -97,6 +97,12 @@ if (is_numeric($uid) && $_SESSION['aid']){
     
         if (is_numeric($caseNo)){
 
+            $limited = collectio_status_check_limit_message((int) $uid);
+            if ($limited !== null){
+                echo json_encode(array("response" => false, "message" => $limited));
+                die();
+            }
+
             $processor = new CollectioInvoiceProcess();
             $response = $processor->getCaseStatus($caseNo);
             
@@ -116,6 +122,12 @@ if (is_numeric($uid) && $_SESSION['aid']){
         $caseNo = \Metadata::get('collectio_case_'.$invoiceID, $uid);
 
         if (!empty($caseNo)){
+
+            $limited = collectio_status_check_limit_message((int) $uid);
+            if ($limited !== null){
+                echo json_encode(array("response" => $limited));
+                die();
+            }
 
             $processor = new CollectioInvoiceProcess();
             $response = $processor->getCaseStatus($caseNo);
@@ -139,6 +151,53 @@ if (is_numeric($uid) && $_SESSION['aid']){
         echo json_encode(array("response" => "Kunne ikke hente status for sak, prøv igjen senere eller kontakt innkrever for mer informasjon."));
     
     
+    }else if ($req=="refresh_status"){
+        // Same completion check as the daily cron, for one case, so a solved case is closed right away
+        $invoiceHash = $_REQUEST['hash'];
+        $invoiceID   = Invoice::get_id_by_hash($invoiceHash);
+        $invoiceUID  = Invoice::get_uid_by_hash($invoiceHash);
+
+        if ($invoiceUID !== $uid || !is_numeric($invoiceID)){
+            echo json_encode(array('status'=>'failed', 'message'=>'Ingen tilgang til denne saken.'));
+            die();
+        }
+
+        if (\Metadata::get('collectio_status_'.$invoiceID, $uid) !== 'processing'){
+            echo json_encode(array('status'=>'updated', 'message'=>'Saken er ikke lenger under oppfølging.'));
+            die();
+        }
+
+        $stmt = \DB::getInstance()->prepare("SELECT i.*, mc.meta_data AS caseNO FROM invoice i INNER JOIN metadata mc ON mc.uid = i.uid AND mc.meta_key = CONCAT('collectio_case_', i.id) WHERE i.id = ? AND i.uid = ? LIMIT 1");
+        $stmt->bind_param('ii', $invoiceID, $uid);
+        $stmt->execute();
+        $invoice = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+
+        if (empty($invoice['caseNO'])){
+            echo json_encode(array('status'=>'failed', 'message'=>'Manglende saksnummer.'));
+            die();
+        }
+
+        $limited = collectio_status_check_limit_message((int) $uid);
+        if ($limited !== null){
+            echo json_encode(array('status'=>'failed', 'message'=>$limited));
+            die();
+        }
+
+        try {
+            $closure = (new CollectioInvoiceProcess())->processCase($invoice);
+        } catch (\Throwable $e) {
+            \debug("Collectio refresh_status", "Sak: ".$invoice['caseNO']." (faktura ".$invoiceID.") - ".$e->getMessage());
+            echo json_encode(array('status'=>'failed', 'message'=>'Kunne ikke hente status fra Collectio. Prøv igjen senere.'));
+            die();
+        }
+
+        if ($closure !== null){
+            echo json_encode(array('status'=>'updated', 'message'=>'Saken er avsluttet: '.$closure['text'].'.'));
+        }else{
+            echo json_encode(array('status'=>'processing', 'message'=>'Ingen endring hos Collectio ennå.'));
+        }
+
     }else if ($req=="get_case_statuslog"){
         // Full Predator status log for a case. Gated so non-admin owners only see it
         // once collectio_case_statuslog_public is enabled (admins always allowed).

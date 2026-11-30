@@ -218,7 +218,6 @@ $filterUrl = fn($status, $q = null) => $currentSlug.'?'.http_build_query(['go' =
                         </div>
                         <div class="collectio-case__status">
                             <span class="cv-pill<?=$meta['pill'] ? ' cv-pill--'.$meta['pill'] : ''?>"><span class="cv-pill__dot"></span><?=htmlspecialchars($meta['label'])?></span>
-                            <div class="collectio-status-live d-none"></div>
                         </div>
                         <div class="collectio-case__actions dropdown dropdown-config">
                             <button class="row-menu-btn" type="button" id="<?=$ddId?>" data-toggle="dropdown" aria-haspopup="true" aria-expanded="false" aria-label="Flere valg">
@@ -235,11 +234,11 @@ $filterUrl = fn($status, $q = null) => $currentSlug.'?'.http_build_query(['go' =
                                 <?php endif; ?>
 
                                 <?php if ($caseStatus === 'processing' && !empty($caseNo)): ?>
-                                    <?php /*
                                     <div class="dropdown-divider"></div>
-                                    <a class="dropdown-item collectio-get-status" href="#" data-hash="<?=htmlspecialchars($hash)?>">
-                                        <i class="hio hio-arrow-path"></i> Hent gjeldende status
+                                    <a class="dropdown-item collectio-refresh-status" href="#" data-hash="<?=htmlspecialchars($hash)?>">
+                                        <i class="hio hio-arrow-path"></i> Oppdater status
                                     </a>
+                                    <?php /*
                                     <a class="dropdown-item text-danger collectio-recall-case" href="#" data-hash="<?=htmlspecialchars($hash)?>" data-case="<?=htmlspecialchars($caseNo)?>">
                                         <i class="hio hio-arrow-uturn-left"></i> Tilbakekall sak
                                     </a>
@@ -254,6 +253,7 @@ $filterUrl = fn($status, $q = null) => $currentSlug.'?'.http_build_query(['go' =
                                 <?php endif; ?>
                             </div>
                         </div>
+                        <div class="collectio-status-live d-none"></div>
                     </li>
                 <?php endforeach; ?>
             </ul>
@@ -321,7 +321,8 @@ $filterUrl = fn($status, $q = null) => $currentSlug.'?'.http_build_query(['go' =
         display: grid;
         grid-template-columns: minmax(0, 1fr) 21rem 8.5rem 9.5rem 28px;
         align-items: center;
-        gap: 1rem;
+        column-gap: 1rem;
+        row-gap: .2rem;
         padding: .8rem 1.1rem;
         border-bottom: 1px solid var(--cv-border);
         font-size: .875rem;
@@ -382,10 +383,23 @@ $filterUrl = fn($status, $q = null) => $currentSlug.'?'.http_build_query(['go' =
     .collectio-case__amount b {
         font-weight: 600;
     }
-    .collectio-case__amount small,
-    .collectio-status-live {
+    .collectio-case__status,
+    .collectio-case--head > span:last-child {
+        justify-self: end;
+    }
+    .collectio-case__amount small {
         font-size: .75rem;
         color: var(--cv-text-muted);
+    }
+    /* Refresh result sits on its own line so it is not squeezed under the pill */
+    .collectio-status-live {
+        grid-column: 1 / 5;
+        grid-row: 2;
+        justify-self: end;
+        font-size: .75rem;
+        line-height: 1.35;
+        color: var(--cv-text-muted);
+        white-space: nowrap;
     }
     .collectio-case__actions {
         justify-self: end;
@@ -404,7 +418,8 @@ $filterUrl = fn($status, $q = null) => $currentSlug.'?'.http_build_query(['go' =
             grid-template-areas:
                 "client amount actions"
                 "facts status actions";
-            gap: .35rem .75rem;
+            column-gap: .75rem;
+            row-gap: .35rem;
         }
         .collectio-case--head {
             display: none;
@@ -413,6 +428,13 @@ $filterUrl = fn($status, $q = null) => $currentSlug.'?'.http_build_query(['go' =
         .collectio-case__facts   { grid-area: facts; }
         .collectio-case__amount  { grid-area: amount; }
         .collectio-case__status  { grid-area: status; align-self: start; justify-self: end; text-align: right; }
+        .collectio-status-live {
+            grid-column: 1 / 3;
+            grid-row: 3;
+            justify-self: end;
+            white-space: normal;
+            text-align: right;
+        }
         .collectio-case__actions { grid-area: actions; align-self: center; }
         .collectio-case__facts {
             display: flex;
@@ -445,11 +467,10 @@ $(function () {
     function disable($el) { $el.css('pointer-events', 'none').css('opacity', 0.6); }
     function enable($el)  { $el.css('pointer-events', '').css('opacity', 1); }
 
-    $(document).on('click', '.collectio-get-status', function (e) {
+    $(document).on('click', '.collectio-refresh-status', function (e) {
         e.preventDefault();
-        const $link  = $(this);
-        const hash   = $link.data('hash');
-        const $live  = $link.closest('.collectio-case').find('.collectio-status-live');
+        const $link = $(this);
+        const $live = $link.closest('.collectio-case').find('.collectio-status-live');
 
         disable($link);
         $live.removeClass('d-none').html('<i class="spinner-border spinner-border-sm mr-1"></i> Henter status…');
@@ -458,11 +479,19 @@ $(function () {
             url: AJAX_URL,
             type: 'GET',
             dataType: 'JSON',
-            data: { req: 'get_status', hash: hash }
+            data: { req: 'refresh_status', hash: $link.data('hash') }
         }).done(function (resp) {
-            $live.html(resp && resp.response ? resp.response : 'Ingen status returnert.');
+            if (resp && resp.status === 'updated') {
+                $.fn.alert(resp.message, 'Status oppdatert', function () { window.location.reload(); });
+            } else if (resp && resp.status === 'processing') {
+                $live.text(resp.message);
+            } else {
+                $live.addClass('d-none');
+                $.fn.alert((resp && resp.message) ? resp.message : 'Kunne ikke oppdatere status.', 'Feil');
+            }
         }).fail(function () {
-            $live.html('<span class="text-danger">Kunne ikke hente status.</span>');
+            $live.addClass('d-none');
+            $.fn.alert('Kunne ikke kommunisere med server.', 'Feil');
         }).always(function () {
             enable($link);
         });

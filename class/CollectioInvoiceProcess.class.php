@@ -352,53 +352,81 @@ class CollectioInvoiceProcess {
             // the mailer — any of which can fail for one case. Isolate each case so the rest
             // of the batch still runs; the failed case stays 'processing' and is retried.
             try {
-                $invoiceID  = intval($invoice['id']);
-                $invoiceUID = intval($invoice['uid']);
-                $caseNO     = $invoice['caseNO'];
-
-                $creditorID = Metadata::get('collectio_creditor_id', $invoiceUID);
-
-                // Completion is driven by Predator's 9xx closure status codes (not restsaldo):
-                //  - a "paid" closure (901/902/903/906/909) settles the invoice in our books
-                //  - every other 9xx is an administrative closure (recalled, time-barred,
-                //    bankruptcy, credited, ...) where the debtor did NOT pay
-                // 301 partial payments are intentionally ignored here (OCR/KID already books the
-                // real partial payments in Nettgiro).
-                $closure = collectio_get_case_closure($caseNO, $creditorID);
+                $closure = $this->processCase($invoice);
 
                 if ($closure === null) {
-                    // No closure code yet (or the status feed was unavailable). Leave the case as
-                    // 'processing' and retry on the next run.
-                    echo "Sak (".$caseNO.") er ikke avsluttet enda (ingen 9xx-kode) eller status er utilgjengelig. Hopper over.<br>";
+                    echo "Sak (".$invoice['caseNO'].") er ikke avsluttet enda (ingen 9xx-kode), status er utilgjengelig eller saken behandles allerede. Hopper over.<br>";
                     continue;
                 }
 
-                $code = (int) $closure['code'];
-                $text = (string) $closure['text'];
-
-                // Persist closure info so the invoice sidebar ("Automatisk oppfølging") can show it.
-                // The status code alone can't classify paid vs administrative (Predator may leave a
-                // non-9xx activity code such as 1040 on a fully paid, closed case), so store the paid
-                // flag and the resolved reason text explicitly.
-                Metadata::set('collectio_closure_code_'.$invoiceID, (string) $code, $invoiceUID);
-                Metadata::set('collectio_closure_paid_'.$invoiceID, $closure['paid'] ? '1' : '0', $invoiceUID);
-                Metadata::set('collectio_closure_text_'.$invoiceID, $text, $invoiceUID);
-                Metadata::set('collectio_closure_date_'.$invoiceID, ($closure['date'] ?: date('Y-m-d')), $invoiceUID);
-
-                if ($closure['paid']) {
-                    $this->completePaidCase($invoice, $invoiceID, $invoiceUID, $text);
-                } else {
-                    $this->completeAdministrativeCase($invoice, $invoiceID, $invoiceUID, $text);
-                }
-
-                // Mark completed so the cron stops querying this case.
-                Metadata::set('collectio_status_'.$invoiceID, 'completed', $invoiceUID);
-                echo "Sak ".$caseNO." merket som completed (".$text."), faktura id = ".$invoiceID." hash = ".$invoice['hash']."<br>";
+                echo "Sak ".$invoice['caseNO']." merket som completed (".$closure['text']."), faktura id = ".$invoice['id']." hash = ".$invoice['hash']."<br>";
 
             } catch (\Throwable $e) {
                 echo "Feil under behandling av sak (".($invoice['caseNO'] ?? '?')."), hopper over: ".$e->getMessage()."<br>";
                 \debug("CollectioInvoiceProcess::processCaseStatus sak-feil", "Sak: ".($invoice['caseNO'] ?? '?')." (faktura ".($invoice['id'] ?? '?').") - ".$e->getMessage());
             }
+        }
+    }
+
+    /**
+     * Check one 'processing' case against Predator and complete it when it has closed.
+     * Shared by the daily cron and the "Oppdater status" action on the cases page.
+     *
+     * @param array $invoice Invoice row (i.*) with the case number as `caseNO`.
+     * @return array|null The closure when the case was completed now, null when it is still open,
+     *                    the status feed was unavailable, or the case is no longer 'processing'.
+     */
+    public function processCase(array $invoice) : ?array {
+        $invoiceID  = intval($invoice['id']);
+        $invoiceUID = intval($invoice['uid']);
+        $caseNO     = $invoice['caseNO'];
+
+        // The cron and a user refresh can hit the same case at once; only one may settle it,
+        // otherwise the payment is registered twice.
+        $lockName = 'collectio_case_'.$invoiceID;
+        $lock = self::$db->q("SELECT GET_LOCK('".$lockName."', 0) AS l");
+        if (!$lock || (int) (self::$db->mfa($lock)['l'] ?? 0) !== 1) return null;
+
+        try {
+            if (Metadata::get('collectio_status_'.$invoiceID, $invoiceUID) !== 'processing') return null;
+
+            $creditorID = Metadata::get('collectio_creditor_id', $invoiceUID);
+
+            // Completion is driven by Predator's 9xx closure status codes (not restsaldo):
+            //  - a "paid" closure (901/902/903/906/909) settles the invoice in our books
+            //  - every other 9xx is an administrative closure (recalled, time-barred,
+            //    bankruptcy, credited, ...) where the debtor did NOT pay
+            // 301 partial payments are intentionally ignored here (OCR/KID already books the
+            // real partial payments in Nettgiro).
+            $closure = collectio_get_case_closure($caseNO, $creditorID);
+
+            // No closure code yet (or the status feed was unavailable): stays 'processing' and is retried.
+            if ($closure === null) return null;
+
+            $code = (int) $closure['code'];
+            $text = (string) $closure['text'];
+
+            // Persist closure info so the invoice sidebar ("Automatisk oppfølging") can show it.
+            // The status code alone can't classify paid vs administrative (Predator may leave a
+            // non-9xx activity code such as 1040 on a fully paid, closed case), so store the paid
+            // flag and the resolved reason text explicitly.
+            Metadata::set('collectio_closure_code_'.$invoiceID, (string) $code, $invoiceUID);
+            Metadata::set('collectio_closure_paid_'.$invoiceID, $closure['paid'] ? '1' : '0', $invoiceUID);
+            Metadata::set('collectio_closure_text_'.$invoiceID, $text, $invoiceUID);
+            Metadata::set('collectio_closure_date_'.$invoiceID, ($closure['date'] ?: date('Y-m-d')), $invoiceUID);
+
+            if ($closure['paid']) {
+                $this->completePaidCase($invoice, $invoiceID, $invoiceUID, $text);
+            } else {
+                $this->completeAdministrativeCase($invoice, $invoiceID, $invoiceUID, $text);
+            }
+
+            // Mark completed so the cron stops querying this case.
+            Metadata::set('collectio_status_'.$invoiceID, 'completed', $invoiceUID);
+
+            return $closure;
+        } finally {
+            self::$db->q("SELECT RELEASE_LOCK('".$lockName."')");
         }
     }
 

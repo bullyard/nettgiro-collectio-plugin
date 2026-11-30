@@ -42,6 +42,37 @@ function collectio_statuslog_visible(): bool {
 }
 
 /**
+ * Allow at most 10 live Collectio status checks per company per calendar day.
+ * Shared by "Oppdater status" and "Hent status". The date is part of the cache
+ * key, so the count starts over at midnight (Europe/Oslo). Returns an error
+ * message when the limit is reached, or null when the check may proceed.
+ * A cache outage allows the check rather than blocking every status request.
+ */
+function collectio_status_check_limit_message(int $uid): ?string {
+    $limit = 10;
+    $key = 'collectio_status_checks_'.$uid.'_'.date('Ymd');
+
+    try {
+        $cached = \CacheManager::array_cache_get($key);
+    } catch (\Throwable $e) {
+        return null;
+    }
+
+    $count = is_array($cached) ? (int) ($cached['n'] ?? 0) : 0;
+    if ($count >= $limit) {
+        return 'Du har brukt dagens grense på '.$limit.' statussjekker. Prøv igjen i morgen.';
+    }
+
+    try {
+        \CacheManager::array_cache_set($key, array('n' => $count + 1), 86400);
+    } catch (\Throwable $e) {
+        return null;
+    }
+
+    return null;
+}
+
+/**
  * Normalize a Predator SOAP result's PaymentSet->Payment into a plain array.
  * SOAP returns a single object (not an array) when there is only one row.
  */
